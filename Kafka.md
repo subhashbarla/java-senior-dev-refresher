@@ -649,3 +649,425 @@ Error handling tiers: (1) transient: bounded retries with backoff, (2) poison: `
 ---
 
 **Batch 2 done (Kafka Q5–Q9). `Kafka.md` is now fully covered.** Say "continue" and I'll start Batch 3 with `spring`: Spring Boot disadvantages, DI/constructor vs field injection with testing, Spring vs Boot, and autoconfiguration internals.
+
+
+---
+
+# FOLLOW-UP ANSWERS: Kafka.md Q1–Q9 (Batches 1 and 2)
+
+## Q1 follow-ups
+
+**Q1a. `ack-mode=record` plus a DB transaction: can you still get duplicates? How do you get effectively-once?**
+Yes. The DB commit and the Kafka offset commit are two separate systems. If the pod dies after the DB commit but before the offset commit, the record is redelivered and processed again. The reverse order loses data, so at-least-once plus idempotency is the standard answer.
+
+Two ways to get effectively-once:
+1. **Idempotent write** keyed on a business id, or on `(topic, partition, offset)`.
+2. **Store the offset in the same DB transaction** and seek to it on assignment. This is exactly-once for the DB sink.
+```java
+@Transactional
+public void handle(ConsumerRecord<String, Settlement> r) {
+    int inserted = jdbc.update("""
+        INSERT INTO settlement(id, amount) VALUES (?, ?)
+        ON CONFLICT (id) DO NOTHING""", r.value().id(), r.value().amount());
+    if (inserted == 0) return;                       // duplicate delivery: no side effects
+    jdbc.update("""
+        INSERT INTO consumer_offsets(topic, part, next_offset) VALUES (?,?,?)
+        ON CONFLICT (topic, part) DO UPDATE SET next_offset = EXCLUDED.next_offset""",
+        r.topic(), r.partition(), r.offset() + 1);
+}
+
+// On (re)assignment, seek to the DB-stored offset instead of Kafka's committed one
+@Component
+class DbOffsetSeeker extends AbstractConsumerSeekAware {
+    @Override
+    public void onPartitionsAssigned(Map<TopicPartition, Long> assignments, ConsumerSeekCallback cb) {
+        assignments.keySet().forEach(tp ->
+            offsetRepo.find(tp.topic(), tp.partition())
+                      .ifPresent(o -> cb.seek(tp.topic(), tp.partition(), o)));
+    }
+}
+```
+Only the idempotent write is needed for most cases. The offset-in-DB variant is for sinks where duplicates cannot be detected cheaply.
+
+**Q1b. ZK→KRaft migration with 40k partitions: what changes in controller failover, and how do you migrate with zero downtime?**
+- **ZK mode:** the new controller must read all metadata (40k partitions) from ZK and push `LeaderAndIsr`/`UpdateMetadata` to every broker. This takes tens of seconds to minutes, during which no leader changes happen, so a failure at that moment is a long outage.
+- **KRaft:** the standby controllers already hold the metadata log in memory. The new active controller is elected by Raft in well under a second, and brokers fetch metadata deltas instead of full state.
+
+Migration (KIP-866, supported from 3.6, so upgrade to a 3.9.x bridge release first, because Kafka 4.0 has no ZK):
+```properties
+# 1) Deploy 3 KRaft controllers in migration mode
+process.roles=controller
+node.id=3000
+controller.quorum.voters=3000@c1:9093,3001@c2:9093,3002@c3:9093
+zookeeper.metadata.migration.enable=true
+zookeeper.connect=zk1:2181,zk2:2181,zk3:2181
+
+# 2) Rolling-restart each broker (still ZK-based) with
+zookeeper.metadata.migration.enable=true
+controller.quorum.voters=3000@c1:9093,...
+controller.listener.names=CONTROLLER
+
+# 3) Controllers copy metadata from ZK. Verify with:  kafka-metadata-quorum.sh describe --status
+# 4) Rolling-restart brokers as KRaft brokers: process.roles=broker, remove zookeeper.connect
+# 5) Remove the migration flag from controllers, then decommission ZK
+```
+Rollback is possible until step 4, so keep the first migration in a staging cluster. Watch `ActiveControllerCount=1`, `UnderReplicatedPartitions=0` between each roll.
+
+## Q2 follow-ups
+
+**Q2a. 10-minute processing per record: raise `max.poll.interval.ms` to 15 minutes?**
+No. A long interval delays dead-consumer detection and still fails when work occasionally takes 16 minutes. Keep `poll()` running and move the slow work off the poll thread:
+1. `pause()` the partitions while work is in flight, but keep calling `poll()` (it returns nothing, and heartbeats and liveness stay healthy).
+2. Process on a worker pool.
+3. Commit from the poll thread only (the consumer is not thread-safe), and only up to the contiguous completed offset.
+```java
+void run() {
+    consumer.subscribe(List.of("ml-jobs"));
+    while (running) {
+        var records = consumer.poll(Duration.ofMillis(200));
+        for (var r : records) {
+            tracker.started(r);                                    // see Q7a OffsetTracker
+            pool.submit(() -> { try { infer(r); } finally { tracker.done(r); } });
+        }
+        if (pool.getQueue().size() > HIGH) consumer.pause(consumer.assignment());
+        else if (pool.getQueue().size() < LOW) consumer.resume(consumer.paused());
+        commit(tracker.safeOffsets());                             // contiguous watermark only
+    }
+}
+```
+On rebalance (`onPartitionsRevoked`), wait for in-flight work or discard it, then commit the safe offsets. For truly long jobs (minutes), Kafka is the wrong executor: publish a job record, store state in a DB, and run it with SQS (visibility timeout plus heartbeat extension), AWS Batch, or Step Functions.
+
+**Q2b. 3 consumers, 48 partitions: how do you pick the partition count, and what does over-partitioning cost?**
+Size from the target throughput, then add growth headroom:
+```
+partitions = max( T / p_producer , T / p_consumer ) × growth
+  T          = target MB/s (or msg/s)
+  p_producer = measured per-partition producer throughput (e.g. 10 MB/s)
+  p_consumer = measured per-partition consumer throughput (e.g. 100 msg/s at 10 ms/record)
+Example: peak 6,000 msg/s / 100 = 60 → ×1.5 growth → 96 → round to 96 (or 64–128)
+```
+Over-partitioning costs:
+- **File handles/memory:** each partition replica has several segment files (`.log`, `.index`, `.timeindex`), so there are tens of thousands of open files per broker.
+- **Controller failover and leader election time:** proportional to partition count (ZK mode especially).
+- **Replication:** more fetch requests per follower, so higher latency and CPU.
+- **End-to-end latency:** a record must wait for batches per partition, and the producer holds a buffer per partition.
+- **Rebalance time and consumer memory.**
+- **Cannot be reduced later.** Increasing it breaks key-to-partition mapping (Q3).
+
+Rule of thumb: stay under a few thousand partitions per broker, or use KRaft for 100k+ per cluster.
+
+## Q3 follow-ups
+
+**Q3a. One hot key causes 40% of traffic: how do you keep ordering and still scale?**
+Per-entity strict ordering means one partition and one thread, so a single hot entity is capped. Options, from least to most invasive:
+1. **Dedicated lane:** route known hot keys to their own partitions via a custom partitioner, so they stop starving other keys.
+2. **Salting with sequence-based resequencing:** spread the hot key over N sub-keys and keep order with a per-key sequence number. The consumer applies in order or rejects stale versions.
+3. **Relax the ordering requirement:** if the operations are commutative (counters, sets), ordering is not needed at all.
+```java
+public class HotKeyPartitioner implements Partitioner {
+    private static final Set<String> HOT = Set.of("merchant-viral-42");
+    @Override public int partition(String topic, Object key, byte[] kb, Object v, byte[] vb, Cluster c) {
+        int n = c.partitionCountForTopic(topic);
+        String k = (String) key;
+        if (HOT.contains(k)) {                    // spread the hot key over the last 8 partitions
+            int lane = Math.floorMod(Utils.murmur2(vb), 8);   // hash of the VALUE, not the key
+            return n - 8 + lane;
+        }
+        return Utils.toPositive(Utils.murmur2(kb)) % (n - 8);  // everything else on the rest
+    }
+    @Override public void configure(Map<String, ?> m) {}
+    @Override public void close() {}
+}
+```
+```sql
+-- consumer side: reject out-of-order / stale writes for the hot key
+UPDATE merchant_stats SET total = ?, version = ?
+WHERE merchant_id = ? AND version < ?;      -- 0 rows updated = stale, drop or re-queue
+```
+You give up strict arrival ordering for that key and keep correctness through versioning.
+
+**Q3b. How do transactions plus `read_committed` guarantee A without C is never seen, and how does fencing work?**
+```java
+props.put(ProducerConfig.TRANSACTIONAL_ID_CONFIG, "ledger-writer-1");   // stable per logical producer
+var producer = new KafkaProducer<String, String>(props);
+producer.initTransactions();                   // registers with the transaction coordinator, bumps the epoch
+try {
+    producer.beginTransaction();
+    producer.send(new ProducerRecord<>("ledger", "catX", "A"));
+    producer.send(new ProducerRecord<>("ledger", "catX", "C"));
+    producer.commitTransaction();              // coordinator writes COMMIT markers to every partition involved
+} catch (ProducerFencedException | OutOfOrderSequenceException e) {
+    producer.close();                          // a newer instance owns this transactional.id; do not retry
+} catch (KafkaException e) {
+    producer.abortTransaction();
+}
+// consumer: isolation.level=read_committed
+```
+- The coordinator (a broker owning a partition of `__transaction_state`) tracks the partitions involved. On commit it first logs `PREPARE_COMMIT`, then writes control markers (COMMIT/ABORT) into each partition.
+- A `read_committed` consumer reads only up to the **Last Stable Offset (LSO)**, the offset before the first still-open transaction, and skips records of aborted transactions. So A and C appear together or not at all.
+- **Fencing:** every `initTransactions()` bumps the producer epoch for that `transactional.id`. A zombie producer (paused by GC or partitioned) with an old epoch gets `ProducerFencedException` on its next call, so it cannot commit stale work.
+
+## Q4 follow-ups
+
+**Q4a. The S3 object expired while the consumer lagged 8 days: how do you align retention?**
+Rules:
+- S3 retention > Kafka retention + maximum tolerated lag + replay window. If Kafka keeps 7 days and replay can go back 7 days, S3 should keep 30+ days.
+- Do not delete on a timer alone: tag the object once processed, and let lifecycle delete tagged objects after a grace period.
+- Alert on consumer lag at 50% of Kafka retention.
+- Handle `NoSuchKey` explicitly: send to the DLT and page, never crash-loop.
+```json
+{ "Rules": [
+  { "ID": "expire-processed", "Status": "Enabled",
+    "Filter": { "Tag": { "Key": "processed", "Value": "true" } },
+    "Expiration": { "Days": 14 } },
+  { "ID": "hard-cap", "Status": "Enabled", "Filter": { "Prefix": "claims/" },
+    "Expiration": { "Days": 60 } } ] }
+```
+```java
+@KafkaListener(topics = "claims.docs")
+void on(ClaimDocUploaded e) {
+    try (var in = s3.getObject(GetObjectRequest.builder().bucket(b).key(e.key()).build())) {
+        ocr.process(in);
+        s3.putObjectTagging(t -> t.bucket(b).key(e.key())
+              .tagging(Tagging.builder().tagSet(Tag.builder().key("processed").value("true").build()).build()));
+    } catch (NoSuchKeyException ex) {
+        throw new NonRetryableException("payload expired: " + e.key(), ex);   // → DLT + alert
+    }
+}
+```
+
+**Q4b. Exactly-once for "Kafka → S3/DB → commit offset": where does EOS stop?**
+Kafka EOS (idempotent producer, transactions, `read_committed`) only covers **Kafka-to-Kafka** flows. The consumed offset and the produced records are committed in one Kafka transaction (`sendOffsetsToTransaction`). A DB or S3 write is outside that transaction, so a crash between the external write and the offset commit makes a replay.
+
+What you add on top: an **idempotent sink**.
+```java
+// S3: a deterministic key means a retry overwrites the same object (PUT is idempotent)
+String key = "out/%s/%d-%d.json".formatted(r.topic(), r.partition(), r.offset());
+s3.putObject(b -> b.bucket(bucket).key(key), RequestBody.fromString(json));
+
+// DB: natural key or offset-based dedup, as in Q1a
+INSERT INTO result(id, payload) VALUES (?, ?) ON CONFLICT (id) DO NOTHING;
+```
+Non-idempotent sinks (an email, a payment API call) need an idempotency key or an inbox/outbox table (see Q9b).
+
+## Q5 follow-ups
+
+**Q5a. A late event arrives after the grace period: what happens, and how do you pick the grace?**
+The record is **dropped** for that window (the window's state has been closed). It shows up in `dropped-records-rate` / `dropped-records-total` (task-level metrics) and a WARN log "Skipping record for expired window".
+
+Choose the grace from data: measure `event_time` vs `stream_time` lateness and use roughly the p99.9, balancing completeness against result delay. With `suppress`, the final result is emitted only after the grace, so a longer grace directly adds latency.
+```java
+builder.stream("txn-events", Consumed.with(Serdes.String(), txnSerde)
+         .withTimestampExtractor(new EventTimeExtractor()))
+  .groupByKey()
+  .windowedBy(TimeWindows.ofSizeAndGrace(Duration.ofHours(1), Duration.ofMinutes(10)))
+  .count()
+  .suppress(Suppressed.untilWindowCloses(Suppressed.BufferConfig.maxBytes(64_000_000).shutDownWhenFull()))
+  .toStream((w, c) -> w.key() + "@" + w.window().start())
+  .to("card-velocity-final");
+```
+For rare very-late data, publish dropped records to a side topic (via a `Processor` that detects lateness) and correct results in a batch job.
+
+**Q5b. Joining `txn-events` (12 partitions) with `card-profile` (6): why does it fail, and what are the options?**
+A stream-table join needs **co-partitioning**: same key, same partition count, same partitioner, so that matching keys are in the same task. Streams throws `TopologyException: ... Topics not co-partitioned` at startup.
+
+| Option | How | Cost |
+|---|---|---|
+| Repartition | Re-key the smaller side to 12 partitions via an internal topic | Extra topic and a network hop. Preferred |
+| `GlobalKTable` | Whole table replicated to every instance. No co-partitioning needed. Lookup on any key | Memory/disk per instance for the entire table, not time-synchronized (eventually consistent), no stream-time semantics |
+| Foreign-key join (KTable-KTable) | Join on a non-key field | Heavier (subscription topics), but correct for CDC-style tables |
+```java
+KTable<String, Profile> profiles = builder.table("card-profile",                 // 6 partitions
+        Consumed.with(Serdes.String(), profileSerde));
+KStream<String, Txn> txns = builder.stream("txn-events");                          // 12 partitions
+
+// Option 1: repartition the table side to match
+KTable<String, Profile> p12 = builder.stream("card-profile")
+        .repartition(Repartitioned.<String, Profile>numberOfPartitions(12).withName("profile-12"))
+        .toTable();
+txns.join(p12, Enriched::of);
+
+// Option 2: GlobalKTable (small reference data only)
+GlobalKTable<String, Profile> gp = builder.globalTable("card-profile");
+txns.join(gp, (k, v) -> k, Enriched::of);
+```
+
+## Q6 follow-ups
+
+**Q6a. What happens between the high watermark (HW) and the log end offset (LEO) when a leader fails, and what did leader epoch (KIP-101) fix?**
+- Records above the HW are **not yet replicated to all ISR members** and are **not visible to consumers**. If the leader dies, a new ISR member becomes leader, and records beyond *its* LEO that only the old leader had are lost (acknowledged only if `acks=1`; with `acks=all` plus `min.insync.replicas` they were never acknowledged).
+- **The bug before KIP-101:** a follower truncated to its **own high watermark** on restart. The HW was propagated lazily, so a follower's HW could lag behind the leader's. Scenario with RF=2 and both brokers restarting: B (follower) has records m1, m2 but HW=1, so it truncates m2; then A crashes and B becomes leader. m2 is lost, although `acks=all` had acknowledged it. A variation produced **diverging logs** with the same offset holding different records.
+- **The fix:** each record batch carries a **leader epoch**, and each broker keeps an epoch→start-offset map. A restarting follower asks the leader `OffsetsForLeaderEpoch` for the end offset of its last epoch and truncates exactly to it, never based on the HW.
+```
+Epoch 5 (leader A): m1 m2 m3          Follower B has m1 m2 (HW=1)
+A crashes, B becomes leader, epoch 6. m3 was never fully replicated and is gone.
+A returns: asks B "end offset of epoch 5?" → 2.  A truncates m3 (offset 2), then follows B. Logs converge.
+```
+Inspect with: `kafka-dump-log.sh --files 00000000000000000000.log --print-data-log` and `leader-epoch-checkpoint` files.
+
+**Q6b. Cutting cost by going to RF=2 across 2 AZs: what do you say?**
+Say no, with numbers: RF=2 means `min.insync.replicas=2` blocks writes whenever one broker is down (no availability), or `=1` risks loss (no durability). Two AZs also cannot form a majority for KRaft controllers. Offer these instead:
+1. **Fetch-from-closest-replica (KIP-392)**: cross-AZ network is often the largest bill line, and this removes most consumer cross-AZ traffic.
+2. **Tiered storage (KIP-405, GA in 3.9)**: keep hot data on local disks, move older segments to S3.
+3. **Compression** (zstd) and a shorter, justified retention.
+4. **Right-size** brokers with Cruise Control and drop unused topics.
+```properties
+# broker
+replica.selector.class=org.apache.kafka.common.replica.RackAwareReplicaSelector
+broker.rack=us-east-1a
+remote.log.storage.system.enable=true          # tiered storage
+# topic
+remote.storage.enable=true
+local.retention.ms=86400000                    # 1 day on disk
+retention.ms=2592000000                        # 30 days total (rest in S3)
+compression.type=producer
+# consumer
+client.rack=us-east-1a
+```
+
+## Q7 follow-ups
+
+**Q7a. Several in-flight messages per partition and safe offset commits?**
+Track completions per partition and commit only the highest offset such that **all lower offsets are complete** (the contiguous watermark).
+```java
+final class OffsetTracker {
+    private final Map<TopicPartition, TreeSet<Long>> inflight = new ConcurrentHashMap<>();
+    private final Map<TopicPartition, TreeSet<Long>> done     = new ConcurrentHashMap<>();
+    private final Map<TopicPartition, Long> committed = new ConcurrentHashMap<>();
+
+    synchronized void started(ConsumerRecord<?, ?> r) {
+        inflight.computeIfAbsent(tp(r), k -> new TreeSet<>()).add(r.offset());
+    }
+    synchronized void done(ConsumerRecord<?, ?> r) {
+        var tp = tp(r);
+        inflight.get(tp).remove(r.offset());
+        done.computeIfAbsent(tp, k -> new TreeSet<>()).add(r.offset());
+    }
+    /** Highest offset+1 that is safe to commit per partition */
+    synchronized Map<TopicPartition, OffsetAndMetadata> safeOffsets() {
+        Map<TopicPartition, OffsetAndMetadata> out = new HashMap<>();
+        for (var e : done.entrySet()) {
+            var tp = e.getKey();
+            long limit = inflight.getOrDefault(tp, new TreeSet<>()).stream().findFirst().orElse(Long.MAX_VALUE);
+            Long best = null;
+            for (long o : e.getValue()) if (o < limit) best = o + 1; else break;
+            if (best != null && best > committed.getOrDefault(tp, -1L)) {
+                out.put(tp, new OffsetAndMetadata(best));
+                committed.put(tp, best);
+                e.getValue().headSet(best).clear();
+            }
+        }
+        return out;
+    }
+    private static TopicPartition tp(ConsumerRecord<?, ?> r) { return new TopicPartition(r.topic(), r.partition()); }
+}
+```
+Anything completed after a slower earlier offset is simply reprocessed after a crash, so the handlers must be idempotent. Libraries such as Confluent's Parallel Consumer implement this for you.
+
+**Q7b. Poison pill: retry topics plus a DLT, and what happens to ordering?**
+```java
+@RetryableTopic(
+    attempts = "4",
+    backoff = @Backoff(delay = 1000, multiplier = 3.0, maxDelay = 30000),
+    autoCreateTopics = "false",
+    include = { TransientException.class },
+    exclude = { ValidationException.class },                 // go straight to DLT
+    dltStrategy = DltStrategy.FAIL_ON_ERROR,
+    topicSuffixingStrategy = TopicSuffixingStrategy.SUFFIX_WITH_INDEX_VALUE)
+@KafkaListener(topics = "notifications", groupId = "notif-svc-v1")
+void on(Notif n) { send(n); }
+
+@DltHandler
+void dlt(Notif n, @Header(KafkaHeaders.EXCEPTION_MESSAGE) String why) {
+    deadLetterRepo.save(n, why);                             // alert and allow manual replay
+}
+```
+Flow: `notifications` → `notifications-retry-0` (1s) → `-retry-1` (3s) → `-retry-2` (9s) → `-dlt`. Each retry topic's consumer **pauses the partition until the message is due**, so no thread sleeps and the main topic keeps flowing.
+
+**Ordering:** non-blocking retries **break per-key ordering**, because later messages for the same key overtake the retried one. If ordering matters, use blocking retries (`DefaultErrorHandler` + backoff, which blocks the partition), or retry to a store keyed by entity and keep processing a "parked" flag so later events for that key are also parked.
+
+## Q8 follow-ups
+
+**Q8a. "Retry in 30 minutes" without blocking the partition or sleeping a thread?**
+Kafka has no delayed delivery. Options:
+1. **Delay topics** with a due-time header: the consumer checks the timestamp, `pause()`s the partition until due, and re-publishes when ready (this is what `@RetryableTopic` does with a long backoff).
+2. **Scheduler table:** persist `(id, run_at, payload)` and have a poller or EventBridge Scheduler / Quartz trigger it.
+3. **SQS `DelaySeconds`** (max 15 minutes), or Step Functions `Wait` / EventBridge Scheduler one-time schedule for longer delays.
+```java
+@RetryableTopic(attempts = "2", backoff = @Backoff(delay = 30 * 60 * 1000), dltStrategy = DltStrategy.FAIL_ON_ERROR)
+@KafkaListener(topics = "orders")
+void on(Order o) { route(o); }
+```
+```sql
+-- scheduler table option (safe across replicas)
+SELECT id, payload FROM delayed_task
+WHERE run_at <= now() AND status = 'PENDING'
+ORDER BY run_at LIMIT 100
+FOR UPDATE SKIP LOCKED;
+```
+Choose by volume: a few thousand delayed items means a table; millions means delay topics with bucketed delays (1m, 5m, 30m topics).
+
+**Q8b. Kafka vs SQS FIFO vs Kinesis**
+| | Kafka (MSK/self-managed) | SQS FIFO | Kinesis Data Streams |
+|---|---|---|---|
+| Ordering scope | Per partition (key) | Per `MessageGroupId` | Per shard (partition key) |
+| Throughput | Very high, scales with partitions and brokers | Limited: 300 msg/s per API action unbatched, 3,000 with batching (higher in high-throughput mode) | Per shard: 1 MB/s or 1,000 rec/s in, 2 MB/s out. On-demand mode scales automatically |
+| Retention | Configurable, up to unlimited (tiered storage) | Up to 14 days, deleted after consume | 24 h default, up to 365 days |
+| Replay | Yes, any offset | No (after delete) | Yes (iterator position) |
+| Consumers | Groups, many independent | One consumer per message (competing) | Multiple (enhanced fan-out: 2 MB/s per consumer per shard) |
+| Dedup | Idempotent producer | 5-min dedup window (`MessageDeduplicationId`) | None built in |
+| Pricing | Broker hours + storage + data transfer | Per request | Per shard-hour + PUT payload (or on-demand per GB) |
+| Ops | Highest | Zero | Low |
+
+Pick SQS FIFO for per-entity ordering at modest throughput and zero ops. Pick Kinesis for AWS-native streaming with Lambda. Pick Kafka for the highest throughput, replay, and a broad ecosystem (Connect, Streams).
+
+## Q9 follow-ups
+
+**Q9a. Outbox table at 800M rows and the DB at 90% CPU: recover and prevent?**
+Recovery:
+1. **Stop scans of the whole table:** a partial index serves only unpublished rows.
+2. **Drain in batches with `SKIP LOCKED`** and several relay workers.
+3. **Never `DELETE` row by row** from a huge table: use **time partitions** and drop old ones.
+4. **Backpressure:** pause producers or lower write rate if lag is dangerous, and shed non-critical events.
+```sql
+CREATE TABLE outbox (
+  id uuid, aggregate_id text, type text, payload jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(), published_at timestamptz
+) PARTITION BY RANGE (created_at);
+CREATE TABLE outbox_2026_12_16 PARTITION OF outbox FOR VALUES FROM ('2026-12-16') TO ('2026-12-17');
+CREATE INDEX ON outbox (created_at) WHERE published_at IS NULL;      -- tiny: only the backlog
+
+-- relay batch
+WITH b AS (
+  SELECT id FROM outbox WHERE published_at IS NULL
+  ORDER BY created_at LIMIT 1000 FOR UPDATE SKIP LOCKED)
+UPDATE outbox o SET published_at = now() FROM b WHERE o.id = b.id RETURNING o.*;
+
+-- retention: drop a whole partition (instant, no bloat)
+DROP TABLE outbox_2026_12_09;
+```
+With Debezium, rows can be deleted immediately in the same transaction (the WAL has the insert), so the table stays tiny. Prevention: alert on **age of the oldest unpublished row**, on relay lag, and on table size.
+
+**Q9b. "Exactly once": where can a duplicate side effect still occur, and how do you make an external call safe?**
+A duplicate occurs when the consumer performs the side effect (an email, a payment call) and crashes before the offset commit. After the restart, the message is processed again and the effect repeats. Kafka cannot undo an effect in another system.
+
+Solutions:
+1. **Idempotency key** sent to the external API (`Idempotency-Key: <eventId>`), if the provider supports it.
+2. **Local request log** with a unique constraint and a state machine, claimed before the call.
+3. **Saga with compensation** (refund, cancel) when the effect cannot be made idempotent.
+```java
+@Transactional
+void handle(PaymentRequested e) {
+    int claimed = jdbc.update("""
+        INSERT INTO payment_attempt(event_id, status) VALUES (?, 'PENDING')
+        ON CONFLICT (event_id) DO NOTHING""", e.eventId());
+    if (claimed == 0) {                                    // duplicate or retry
+        var st = jdbc.queryForObject("SELECT status FROM payment_attempt WHERE event_id=?", String.class, e.eventId());
+        if ("DONE".equals(st)) return;                     // already completed
+        // PENDING = a previous attempt may have called the API: re-call with the SAME idempotency key
+    }
+    var res = gateway.charge(e.amount(), /*idempotencyKey*/ e.eventId().toString());
+    jdbc.update("UPDATE payment_attempt SET status='DONE', provider_ref=? WHERE event_id=?", res.ref(), e.eventId());
+}
+```
+The key idea: the idempotency key is the **event id**, never a fresh UUID generated on retry.
