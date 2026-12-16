@@ -7,3 +7,177 @@ How to use ExecutorService with CompletableFuture. Gave a scenario to place an O
 steps as:- a. initiate payment b. update inventory c. send email to user. Implement the above
 using Completable Future
 
+
+
+---
+
+# BATCH 17 (continued) — MultiThreading: Producer–Consumer, "Add 1 to All Numbers with N Threads", Order Flow with ExecutorService + CompletableFuture
+
+---
+
+# Q1. Producer–Consumer
+
+## 1. Production Outage Scenario
+**Log-shipping agent, peak hour.** The agent's heap hits 100%, the host is OOM-killed and logs are lost. A hand-written `wait/notify` buffer also hung twice a week.
+
+- **Metrics:** in-memory queue length 4M, producers 20× faster than the single consumer; thread dump shows consumers `WAITING` forever though items exist (lost wakeup).
+
+## 2. Root Cause & Broken Code
+```java
+// BROKEN: unbounded buffer, `if` instead of `while`, notify() instead of notifyAll()
+class Buffer { private final Queue<String> q = new LinkedList<>();
+  synchronized void put(String s) { q.add(s); notify(); }                       // never blocks the producer: OOM
+  synchronized String take() throws InterruptedException { if (q.isEmpty()) wait(); return q.poll(); }  // spurious wakeup / stolen item → null
+}
+```
+
+## 3. Staff-Level Fix
+```java
+BlockingQueue<Event> queue = new ArrayBlockingQueue<>(10_000);                  // bounded = back-pressure
+Event POISON = new Event(null);
+
+Runnable producer = () -> { try { for (Event e : source) queue.put(e); /* blocks when full */ queue.put(POISON); }
+                            catch (InterruptedException ie) { Thread.currentThread().interrupt(); } };
+Runnable consumer = () -> { try { while (true) { Event e = queue.take(); if (e == POISON) { queue.put(POISON); break; } process(e); } }
+                            catch (InterruptedException ie) { Thread.currentThread().interrupt(); } };
+ExecutorService ex = Executors.newFixedThreadPool(5);
+ex.submit(producer); for (int i = 0; i < 4; i++) ex.submit(consumer);
+```
+**Manual `wait/notify` version (what interviewers ask):**
+```java
+class Buffer<T> { private final Queue<T> q = new ArrayDeque<>(); private final int cap;
+  Buffer(int cap) { this.cap = cap; }
+  synchronized void put(T t) throws InterruptedException { while (q.size() == cap) wait(); q.add(t); notifyAll(); }
+  synchronized T take() throws InterruptedException { while (q.isEmpty()) wait(); T t = q.poll(); notifyAll(); return t; }
+}
+```
+
+## 4. Concepts & Internals
+`wait()` releases the monitor and must be in a **`while` loop** (spurious wakeups, other consumers). `notifyAll` avoids waking the wrong kind of waiter. `BlockingQueue` implementations (`ArrayBlockingQueue` single lock, `LinkedBlockingQueue` two locks, `SynchronousQueue` hand-off, `PriorityBlockingQueue`) use `ReentrantLock` + `Condition` (`notFull`, `notEmpty`). Termination: poison pill, or `shutdown` + drain.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** a bounded queue pushes the problem to the producer (blocking or dropping); ordering across multiple consumers is lost.
+
+**Q: What if the producer must not block (HTTP request thread)?** Use `offer(e, timeout)` and return 429/503 or spill to disk/Kafka.
+```java
+if (!queue.offer(e, 50, TimeUnit.MILLISECONDS)) throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS);
+```
+**Q: Need per-key ordering with many consumers?** Partition: hash(key) % N, one queue and one consumer per partition (the Kafka model).
+
+---
+
+# Q2. "Given a List of Integers and N Threads, Add 1 to Every Number and Return the Final List"
+
+## 1. Production Outage Scenario
+**Batch re-pricing job.** A "parallel" job returns lists with missing/null/duplicated entries intermittently and, once, with an `ArrayIndexOutOfBoundsException`.
+
+- **Metrics:** output size sometimes 99,987 instead of 100,000; non-reproducible; fixed by running single-threaded.
+
+## 2. Root Cause & Broken Code
+```java
+// BROKEN: all threads add to a shared ArrayList (not thread-safe) and order is lost
+List<Integer> result = new ArrayList<>();
+for (Integer n : input) pool.submit(() -> result.add(n + 1));     // data race on size/array; also never waited for completion
+return result;                                                     // returned before tasks finish
+```
+
+## 3. Staff-Level Fix
+Partition into disjoint index ranges, each thread writes only to its own slots of a pre-sized array (no sharing, order preserved), and wait for all.
+```java
+public static List<Integer> addOne(List<Integer> input, int threads) throws Exception {
+    int n = input.size();
+    Integer[] out = new Integer[n];                                           // each index written by exactly one thread
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    try {
+        int chunk = (n + threads - 1) / threads;
+        List<Future<?>> fs = new ArrayList<>();
+        for (int t = 0; t < threads; t++) {
+            final int from = t * chunk, to = Math.min(n, from + chunk);
+            if (from >= to) break;
+            fs.add(pool.submit(() -> { for (int i = from; i < to; i++) out[i] = input.get(i) + 1; }));
+        }
+        for (Future<?> f : fs) f.get();                                       // waits and rethrows failures; happens-before makes `out` visible
+    } finally { pool.shutdown(); }
+    return Arrays.asList(out);
+}
+```
+Test: `assertEquals(List.of(2,3,4,5), addOne(List.of(1,2,3,4), 3));` plus empty list, threads > size, and a 1M-element comparison against a sequential result.
+**Alternatives:** `input.parallelStream().map(x -> x + 1).collect(toList())` (order preserved by `collect`); `CompletableFuture` per chunk with `allOf`.
+
+## 4. Concepts & Internals
+No shared mutable state = no locking. `Future.get()` establishes **happens-before**, so the main thread sees the array writes. Use random-access input (`ArrayList`) because `input.get(i)` on a `LinkedList` is O(n). For such a tiny operation the threads cost more than they save: parallelism only pays when per-element work is significant.
+
+## 5. Trade-offs & Follow-ups (with answers)
+**Q: Why not `Collections.synchronizedList` or `CopyOnWriteArrayList` for the result?** Correct but order is still nondeterministic with `add`, and locking/copy costs dominate. Index-partitioning is lock-free and ordered.
+**Q: What if the list is huge and must stream?** Chunk into batches and use a `BlockingQueue` pipeline, or `Stream` with a custom `ForkJoinPool` (`pool.submit(() -> list.parallelStream()...).get()`).
+
+---
+
+# Q3. Order Placement with `ExecutorService` + `CompletableFuture`: (a) Initiate Payment, (b) Update Inventory, (c) Send Email
+
+## 1. Production Outage Scenario
+**Checkout, flash sale.** Customers are charged, but the order shows "failed"; others get a confirmation email though inventory was never reserved; the email provider's 30 s timeouts stall checkout.
+
+- **Metrics:** payment success 100% but `orders_confirmed` 82%; email latency p99 30 s increases checkout latency 1:1; retries double-charge a few customers.
+
+## 2. Root Cause & Broken Code
+```java
+// BROKEN: email blocks the order path, failures ignored, no compensation, common pool, no idempotency
+CompletableFuture.runAsync(() -> payment.charge(order));
+CompletableFuture.runAsync(() -> inventory.reserve(order));
+CompletableFuture.runAsync(() -> mail.send(order));          // all three in parallel: email sent even if payment fails
+return "OK";                                                  // returned before anything finishes
+```
+
+## 3. Staff-Level Fix
+Dependencies: payment and inventory are **critical** and the email must happen **only after both succeed** and must **not** block or fail the order.
+```java
+public class OrderService {
+    private final ExecutorService io = new ThreadPoolExecutor(16, 32, 60, TimeUnit.SECONDS, new ArrayBlockingQueue<>(500), new ThreadPoolExecutor.CallerRunsPolicy());
+
+    public OrderResult place(Order order) {
+        CompletableFuture<PaymentRef> pay = CompletableFuture
+                .supplyAsync(() -> payment.charge(order, order.idempotencyKey()), io)       // idempotency key prevents double charge on retry
+                .orTimeout(3, TimeUnit.SECONDS);
+        CompletableFuture<Void> stock = CompletableFuture
+                .runAsync(() -> inventory.reserve(order), io)
+                .orTimeout(2, TimeUnit.SECONDS);
+
+        try {
+            return pay.thenCombine(stock, (p, s) -> p)                                       // wait for BOTH critical steps
+                      .thenApply(p -> { orders.markConfirmed(order, p);
+                                        CompletableFuture.runAsync(() -> mail.send(order), io)   // fire-and-forget AFTER success
+                                                .exceptionally(ex -> { log.warn("email failed, will retry via outbox", ex); return null; });
+                                        return OrderResult.confirmed(order.id()); })
+                      .exceptionally(ex -> compensate(order, pay, stock, ex))
+                      .join();
+        } catch (CompletionException e) { throw new OrderFailedException(e.getCause()); }
+    }
+
+    private OrderResult compensate(Order o, CompletableFuture<PaymentRef> pay, CompletableFuture<Void> stock, Throwable ex) {
+        if (!pay.isCompletedExceptionally() && pay.isDone())   payment.refund(o, o.idempotencyKey());    // undo what succeeded (saga)
+        if (!stock.isCompletedExceptionally() && stock.isDone()) inventory.release(o);
+        orders.markFailed(o, ex.getMessage());
+        return OrderResult.failed(o.id());
+    }
+}
+```
+If steps must be sequential (reserve stock first, then charge): `inventory` → `thenCompose(payment)` → `thenRun(email)`. In production prefer an **outbox + events** for the email (reliable and decoupled).
+
+## 4. Concepts & Internals
+`thenCombine` waits for two independent futures; `thenCompose` chains dependent async steps; `allOf` waits for N; `exceptionally/handle` gives compensation points. Pass your own executor, never block inside a common-pool stage, and always set timeouts. Distributed atomicity does not exist here: use saga compensation and idempotency keys.
+
+## 5. Trade-offs & Follow-ups (with answers)
+**Q: How do you test it?** Inject fake clients; assert payment failure → inventory released and no email; email failure → order still confirmed.
+```java
+@Test void paymentFailureReleasesStockAndSendsNoEmail() {
+    when(payment.charge(any(), any())).thenThrow(new PaymentDeclined());
+    assertEquals(FAILED, service.place(order).status());
+    verify(inventory).release(order); verifyNoInteractions(mail);
+}
+```
+**Q: What if the JVM crashes between payment and `markConfirmed`?** The in-memory chain is lost: persist an order state machine (`PENDING → PAID → CONFIRMED`) and a reconciliation job, or use a durable saga/outbox (see `microservices.md` Saga answers).
+
+---
+
+**Batch 17 done (Executors/thread pools, CountDownLatch vs CyclicBarrier, Future vs CompletableFuture, producer-consumer, add-1 with N threads, order flow).**
