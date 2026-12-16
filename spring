@@ -65,3 +65,3134 @@ spring-boot security
 
 
 
+
+
+---
+
+# BATCH 3 — spring Q1–Q4 (answered in depth)
+Covers: (1) Disadvantages of Spring Boot, (2) Dependency injection: field vs constructor, with testing, (3) Spring vs Spring Boot, and when to choose plain Spring (Q29), (4) Auto-configuration internals, `@ConditionalOnClass` vs `@ConditionalOnBean`.
+
+---
+
+# Q1. Disadvantages of Spring Boot (the "hidden defaults" tax)
+
+## 1. Production Outage Scenario
+**Checkout API, 20:15, flash sale.** Traffic goes from 800 to 6,000 rps.
+
+- **Alerts:** p99 goes from 120ms to 14s, then 503s. `hikaricp_connections_pending` is above 200 and `hikaricp_connections_active` is pinned at 10/10. Tomcat `busy threads` is 200/200. The DB itself is idle at 15% CPU.
+- **Impact:** checkout down 11 minutes. The DB is fine, so the incident was misdiagnosed as "needs a bigger RDS" at first.
+
+## 2. Root Cause & Broken Code
+Nobody chose the defaults. Boot did:
+- **Hikari pool = 10** and **Tomcat max threads = 200**, so 190 threads queue for 10 connections.
+- **`spring.jpa.open-in-view=true`** (the default) holds a DB connection from the start of the request until the view or JSON is rendered. The controller below makes a slow HTTP call while still holding a connection.
+
+```java
+// BROKEN: relies on defaults + lazy entity serialized in the controller
+@GetMapping("/orders/{id}")
+public Order get(@PathVariable Long id) {
+    Order o = repo.findById(id).orElseThrow();   // connection acquired (OSIV) and kept
+    o.setShipping(shippingClient.quote(o));      // 2s remote call, connection still held
+    return o;                                    // Jackson lazy-loads o.getItems() → more queries
+}
+```
+```yaml
+# application.yml: nothing configured, so every default applies
+```
+
+## 3. Staff-Level Fix
+```yaml
+spring:
+  jpa:
+    open-in-view: false                     # connection released at @Transactional boundary
+  datasource.hikari:
+    maximum-pool-size: 30                   # sized from DB capacity, not guessed
+    minimum-idle: 30                        # fixed-size pool, avoids resize churn
+    connection-timeout: 2000                # fail fast instead of queueing for 30s
+    max-lifetime: 1500000                   # < DB/proxy idle kill (e.g. RDS Proxy / NAT)
+    leak-detection-threshold: 10000
+server:
+  tomcat:
+    threads.max: 100
+    accept-count: 50
+  shutdown: graceful
+spring.lifecycle.timeout-per-shutdown-phase: 30s
+management.endpoints.web.exposure.include: health,prometheus
+```
+```java
+@GetMapping("/orders/{id}")
+public OrderDto get(@PathVariable Long id) {
+    OrderDto base = orderService.load(id);        // @Transactional(readOnly = true), returns a DTO
+    var quote = shippingClient.quote(base);       // no DB connection held here
+    return base.withShipping(quote);
+}
+```
+Also add **startup guards**: a `startupProbe` in K8s (to absorb slow starts), `spring.main.lazy-initialization=false` in prod (so failures surface at boot), and `--debug` or the Actuator `conditions` endpoint in CI to assert which autoconfigs are active.
+
+## 4. Concepts & Internals: the real disadvantages (what to say in the interview)
+| Disadvantage | Why it bites | Mitigation |
+|---|---|---|
+| Opinionated defaults | OSIV, pool=10, threads=200, `ddl-auto` inherited by embedded DB | Explicit config + review of the effective config (`/actuator/configprops`, `/actuator/env`) |
+| "Magic" / hard to debug | Behavior comes from conditions on classpath contents | `--debug` condition report, `@ConditionalOn…` knowledge |
+| Startup time and memory | Classpath scanning, reflection, proxies; JVM warm-up | AppCDS, layered jars, lazy beans on non-critical paths, GraalVM native image, CRaC |
+| Fat jar / large images | 60–150MB jars | `jarmode=layertools` for Docker layer caching, jlink |
+| Dependency coupling | Boot BOM pins Jackson/Netty/Hibernate versions; overriding causes `NoSuchMethodError` | Use the BOM, avoid hand-pinning, check `mvn dependency:tree` |
+| Upgrade churn | Boot 2→3 means `javax`→`jakarta`, Hibernate 6, Security lambda DSL | OpenRewrite recipes, upgrade one minor at a time |
+| Not ideal for tiny functions | Cold-start cost on Lambda | Native image, SnapStart, or Micronaut/Quarkus |
+
+Concrete example of the OSIV mechanics: with OSIV on, `OpenEntityManagerInViewInterceptor` binds an `EntityManager` to the request thread at the start. The JDBC connection is checked out on the first query and is only returned when the request completes, not when your service method returns.
+
+## 5. Trade-offs & Follow-ups
+- **Cost:** `open-in-view=false` means you now get `LazyInitializationException` wherever a lazy entity leaks out of a transaction, so you must use DTOs, `JOIN FETCH` or `@EntityGraph`. A fixed pool sized too small becomes the new bottleneck, and sizing needs a load test.
+- **Q:** You have 40 pods × pool 30 = 1,200 connections against Postgres with `max_connections=500`. What happens, and how do you fix it (PgBouncer/RDS Proxy, smaller pools, the formula `connections ≈ ((core_count × 2) + effective_spindle_count)`)?
+- **Q:** With Java 21 virtual threads (`spring.threads.virtual.enabled=true`), is the pool of 10 still the bottleneck? What new failure mode appears (pinning inside `synchronized`, unbounded concurrency hammering the DB), and how do you bound it with a semaphore/bulkhead?
+
+---
+
+# Q2. Dependency Injection: Types, Field vs Constructor Injection, and Testing
+
+## 1. Production Outage Scenario
+**Friday deploy, Boot 2.5 → 2.7.** The canary pod goes into `CrashLoopBackOff`; the rollout stops at 1/12 and then pages.
+
+- **Log:** `APPLICATION FAILED TO START … The dependencies of some of the beans in the application context form a cycle: orderService → paymentService → orderService`.
+- **Why it was hidden:** it worked for 3 years because Boot ≤2.5 allowed circular references by default. Boot 2.6+ prohibits them (`spring.main.allow-circular-references=false`). Meanwhile, the unit tests were green, because `@InjectMocks` filled the fields without Spring.
+
+## 2. Root Cause & Broken Code
+Field injection hides the dependency graph and makes cycles and nulls possible:
+```java
+// BROKEN
+@Service
+public class OrderService {
+    @Autowired private PaymentService paymentService;     // cycle
+    @Autowired private InventoryClient inventory;         // 5 more of these...
+    public void place(Order o) { paymentService.charge(o); ... }
+}
+@Service
+public class PaymentService {
+    @Autowired private OrderService orderService;         // cycle
+}
+
+// "test" that cannot catch it
+@ExtendWith(MockitoExtension.class)
+class OrderServiceTest {
+    @InjectMocks OrderService svc;       // reflection into private fields, no wiring validated
+    @Mock PaymentService payment;
+}
+```
+Other problems: the fields can't be `final` (so not immutable or thread-safe by construction), `new OrderService()` yields an object with null fields (NPE), and 8 `@Autowired` fields hide the fact that the class has too many responsibilities.
+
+## 3. Staff-Level Fix
+```java
+@Service
+public class OrderService {
+    private final PaymentGateway payments;      // depend on the abstraction
+    private final InventoryClient inventory;
+    private final Clock clock;
+
+    public OrderService(PaymentGateway payments, InventoryClient inventory, Clock clock) {
+        this.payments = payments; this.inventory = inventory; this.clock = clock;
+    }
+    // single constructor → @Autowired optional since Spring 4.3
+}
+
+// Break the cycle by extracting the shared logic or inverting with an event
+@Service class PaymentService implements PaymentGateway {
+    PaymentService(ApplicationEventPublisher events) {...}   // publishes PaymentCompleted
+}
+@Service class OrderEventsHandler {
+    @TransactionalEventListener void on(PaymentCompleted e) { ... }
+}
+```
+Testing, three layers:
+```java
+// 1. Pure unit test: no Spring, no reflection. Compiler enforces the contract.
+class OrderServiceTest {
+    PaymentGateway payments = mock(PaymentGateway.class);
+    InventoryClient inv = mock(InventoryClient.class);
+    OrderService svc = new OrderService(payments, inv, Clock.fixed(Instant.EPOCH, UTC));
+
+    @Test void charges_once() {
+        svc.place(order());
+        verify(payments, times(1)).charge(any());
+    }
+}
+
+// 2. Slice test
+@WebMvcTest(OrderController.class)
+class OrderControllerTest { @MockitoBean OrderService svc; @Autowired MockMvc mvc; }
+
+// 3. Wiring/smoke test that fails the build on cycles or missing beans
+@SpringBootTest
+class ContextLoadsTest { @Test void contextLoads() {} }
+```
+Enforce in CI: keep `spring.main.allow-circular-references=false` (never set it to `true` as a "fix"), and add an ArchUnit rule for "no field injection".
+
+## 4. Concepts & Internals
+**Types of injection:** constructor (preferred), setter (optional dependencies), field (reflection, avoid in production code). Method/`@Bean` parameter injection is also used in `@Configuration`.
+
+**How it works:** `DefaultListableBeanFactory` creates a bean as: instantiate (constructor resolved by `AutowiredAnnotationBeanPostProcessor` / constructor resolution) → populate properties → `BeanPostProcessor`s (this is where AOP proxies are wrapped) → init callbacks → ready. With constructor injection, a cycle can never be satisfied because the object doesn't exist yet when its dependency needs it, so Spring throws `BeanCurrentlyInCreationException` immediately. With field/setter injection Spring used a **3-level singleton cache** (early references) to hand out half-built objects, which is the hole that hid the cycle.
+
+Concrete example: A needs B, and B needs A, both by constructor → `A(B)` needs a finished B, and `B(A)` needs a finished A: impossible. By field: Spring creates raw A, exposes the early reference, creates B with raw A, then finishes A. It works until the AOP proxy of A differs from the raw A that B holds, which causes the infamous "bean was injected in raw version" bug.
+
+Qualifier choices: `@Primary` (default candidate), `@Qualifier("name")` (explicit), and injecting `List<PaymentGateway>` or `Map<String, PaymentGateway>` (strategy pattern).
+
+## 5. Trade-offs & Follow-ups
+- **Cost:** constructors get verbose (Lombok `@RequiredArgsConstructor` helps, but still document it). Constructor injection exposes a bloated class (7+ params), which is a good thing but forces a refactor. For genuinely cyclic domain logic you need events or `@Lazy` (a proxy that defers resolution), and `@Lazy` is a smell to use sparingly.
+- **Q:** A singleton bean needs a new `prototype`/request-scoped dependency per call. Constructor injection gives one instance forever. How do you solve it (`ObjectProvider<T>`, `@Lookup`, scoped proxy), and what are the costs?
+- **Q:** `@Autowired` on a `List<Handler>`: how is ordering determined (`@Order`, `Ordered`), and what happens if two beans have the same type but you inject by a single type? Walk through the resolution algorithm (type → `@Primary` → `@Priority` → parameter name).
+
+---
+
+# Q3. Spring vs Spring Boot (and when to choose plain Spring, Q29)
+
+## 1. Production Outage Scenario
+**Legacy `claims-service` (plain Spring MVC 5, WAR on shared Tomcat 9).** A security patch bumps `jackson-databind` in the parent POM.
+
+- **Alerts:** after the deploy, 100% of requests return 500: `java.lang.NoSuchMethodError: com.fasterxml.jackson.databind.ObjectMapper.…`. Rollback is slow because the WAR is deployed manually to a Tomcat shared by 4 apps, and two other apps break as well because of the shared `lib/`.
+
+## 2. Root Cause & Broken Code
+In plain Spring, **you** are the integrator: you pick and align the versions of Spring, Jackson, Hibernate, validation and the servlet container, and you write the wiring.
+```xml
+<!-- BROKEN: hand-managed versions, no BOM -->
+<dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-databind</artifactId><version>2.15.0</version></dependency>
+<dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-core</artifactId><version>2.9.10</version></dependency>
+<!-- plus a shared Tomcat lib/ with a third Jackson version -->
+```
+```java
+// Manual wiring that Boot would autoconfigure
+@Configuration @EnableWebMvc @ComponentScan("com.acme")
+public class WebConfig implements WebMvcConfigurer {
+    @Bean DataSource ds() { ... }
+    @Bean LocalContainerEntityManagerFactoryBean emf() { ... }
+    @Bean PlatformTransactionManager tx(EntityManagerFactory f) { ... }
+    @Override public void configureMessageConverters(List<HttpMessageConverter<?>> c) { ... }
+}
+```
+
+## 3. Staff-Level Fix
+Move to Boot and let the BOM manage versions, with an embedded server in a container:
+```xml
+<parent>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-parent</artifactId>
+  <version>3.3.x</version>
+</parent>
+<dependencies>
+  <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>
+  <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-data-jpa</artifactId></dependency>
+  <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-actuator</artifactId></dependency>
+</dependencies>
+```
+```java
+@SpringBootApplication
+public class ClaimsApplication { public static void main(String[] a){ SpringApplication.run(ClaimsApplication.class, a);} }
+```
+```dockerfile
+FROM eclipse-temurin:21-jre
+COPY --from=build /app/layers/ ./     # layertools: dependencies / spring-boot-loader / snapshot / application
+ENTRYPOINT ["java","-XX:MaxRAMPercentage=75","org.springframework.boot.loader.launch.JarLauncher"]
+```
+Migration plan (do not big-bang): strangler approach, one module at a time, with contract tests on the HTTP API and OpenRewrite for `javax` → `jakarta`.
+
+**When to choose plain Spring over Boot (Q29):**
+- You need to embed Spring in a host that controls the lifecycle or classloader (an app server mandating a shared WAR, a plugin container, an OSGi/Eclipse RCP app, a library or framework that must not auto-configure).
+- Hard constraint on startup/footprint where you hand-pick exactly 3 modules (rare today; native image and Boot slimming reduced this case).
+- Regulated environment where auto-configuration is prohibited and every bean must be explicit.
+Otherwise, Boot is the default choice.
+
+## 4. Concepts & Internals
+| | Spring Framework | Spring Boot |
+|---|---|---|
+| What | IoC/DI container, AOP, MVC, Tx, data access | Opinionated layer on top of Spring |
+| Config | You write it (XML/Java config) | Auto-configuration by classpath + properties |
+| Dependencies | You align versions | Starters + BOM (`spring-boot-dependencies`) |
+| Server | Deploy WAR to external container | Embedded Tomcat/Jetty/Undertow |
+| Ops | Bring your own | Actuator (health, metrics), graceful shutdown, externalized config, profiles |
+| Packaging | WAR/EAR | Executable ("fat") jar, layered, or native |
+
+Boot adds no new container features: it is Spring plus (1) starters, (2) auto-configuration, (3) the embedded server, (4) externalized configuration, and (5) production tooling. Example: `starter-web` brings `spring-webmvc`, Jackson and Tomcat, and `WebMvcAutoConfiguration` registers `DispatcherServlet` and `ObjectMapper` for you.
+
+## 5. Trade-offs & Follow-ups
+- **Cost:** Boot's fat jars and defaults cost memory and startup time (see Q1). You trade explicit control for convenience. Moving from a shared Tomcat to one container per service changes the cost model (more JVMs, more memory).
+- **Q:** Four WARs share a Tomcat today and you move each to its own Boot container on K8s. How do you size memory and CPU requests/limits (JVM `MaxRAMPercentage`, metaspace, direct memory), and what happens with CPU throttling during JIT warm-up?
+- **Q:** How would you run a zero-downtime migration of the `claims-service` database sessions, HTTP sessions (sticky vs Redis-backed `spring-session`), and scheduled jobs (so they run once and not N times)?
+
+---
+
+# Q4. What Auto-configuration Does, Its Internals, `@ConditionalOnClass` vs `@ConditionalOnBean`
+
+## 1. Production Outage Scenario
+**New staging-like environment promoted to prod, 09:00.** The `ledger-service` pod passes readiness and receives traffic.
+
+- **Symptoms:** at 09:40 the pod restarts for an unrelated reason. After restart, **all of the morning's data is gone**. `SELECT count(*)` on the real Postgres shows zero new rows.
+- **Cause:** the `SPRING_DATASOURCE_URL` secret was not mounted in the new namespace. `h2` was on the compile classpath by accident (it had been declared without `<scope>test</scope>`), so Boot silently started an **embedded in-memory H2** with `ddl-auto=create-drop`.
+
+## 2. Root Cause & Broken Code
+Auto-configuration is conditional on what is on the classpath and what is missing. `DataSourceAutoConfiguration` found no `url` property but found H2, so it created an embedded database.
+```xml
+<!-- BROKEN -->
+<dependency>
+  <groupId>com.h2database</groupId><artifactId>h2</artifactId>   <!-- no <scope>test</scope> -->
+</dependency>
+```
+```yaml
+# BROKEN: no fail-fast, no explicit datasource
+spring.jpa.hibernate.ddl-auto: create-drop
+```
+
+## 3. Staff-Level Fix
+```xml
+<dependency>
+  <groupId>com.h2database</groupId><artifactId>h2</artifactId><scope>test</scope>
+</dependency>
+```
+```yaml
+spring:
+  datasource:
+    url: ${DB_URL}                      # no default → startup fails if missing
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
+  jpa.hibernate.ddl-auto: validate      # schema owned by Flyway/Liquibase
+  flyway.enabled: true
+```
+```java
+@ConfigurationProperties("ledger")
+@Validated
+public record LedgerProps(@NotBlank String region, @Min(1) int batchSize) {}
+
+@Configuration
+@ConditionalOnProperty(name = "spring.datasource.url")           // explicit guard
+class DataSourceGuard {}
+
+// Prod safety net: readiness depends on the *real* DB, not any DataSource
+@Bean HealthIndicator dbIdentity(JdbcTemplate jdbc) {
+    return () -> "PostgreSQL".equals(jdbc.queryForObject("select 'PostgreSQL'", String.class))
+        ? Health.up().build() : Health.down().build();
+}
+```
+Prove behavior in CI:
+```java
+@SpringBootTest
+class NoEmbeddedDbInProdProfileTest {
+    @Autowired DataSource ds;
+    @Test void notEmbedded() { assertThat(ds.getConnection().getMetaData().getURL()).doesNotContain("h2"); }
+}
+```
+Debugging tools: run with `--debug` (or `debug=true`) for the **Conditions Evaluation Report** (Positive/Negative matches), `/actuator/conditions`, and `/actuator/beans`. Exclude explicitly when needed: `@SpringBootApplication(exclude = DataSourceAutoConfiguration.class)`.
+
+## 4. Concepts & Internals
+**What auto-configuration does:** it registers beans for you based on conditions: classpath contents, existing beans, properties, and the web application type.
+
+**How it works end to end:**
+1. `@SpringBootApplication` = `@SpringBootConfiguration` + `@ComponentScan` + `@EnableAutoConfiguration`.
+2. `@EnableAutoConfiguration` imports `AutoConfigurationImportSelector`.
+3. The selector loads candidate class names from `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` in every jar on the classpath. (Before Boot 2.7, these were under the `EnableAutoConfiguration` key in `META-INF/spring.factories`. Boot 3 removed that for auto-configs, so **say that in the interview**.)
+4. It removes exclusions, then filters candidates cheaply using metadata (`spring-autoconfigure-metadata.properties`) so classes are never loaded unless needed.
+5. Each remaining `@AutoConfiguration` class has `@Conditional…` annotations evaluated during bean definition registration.
+6. User beans are registered *before* auto-configuration, so `@ConditionalOnMissingBean` lets **your bean win**. Auto-configs are deferred imports.
+
+**Starter vs autoconfigure:** a *starter* is an empty-ish POM that pulls the right dependencies (`spring-boot-starter-data-jpa` → Hibernate, Spring Data JPA, HikariCP). The *autoconfigure* module holds the conditional configuration. Libraries ship their own starter + autoconfigure.
+
+**`@ConditionalOnClass` vs `@ConditionalOnBean`:**
+| | `@ConditionalOnClass` | `@ConditionalOnBean` |
+|---|---|---|
+| Checks | A class is present on the classpath | A bean of that type/name exists in the `BeanFactory` |
+| When evaluated | Parse time, using ASM metadata, with no class loading, so it's safe if the class is absent | During registration, so it depends on **ordering** |
+| Typical use | "If Hibernate is on the classpath, configure JPA" | "If there is a `DataSource` bean, configure `JdbcTemplate`" |
+| Pitfall | On a *method* the class is loaded, so put it on a nested/class-level config to avoid `NoClassDefFoundError` | Only reliable in auto-configurations with `@AutoConfiguration(after = X.class)`. In a normal `@Configuration` it depends on scan order and can silently not match |
+
+Custom starter example:
+```java
+@AutoConfiguration(after = DataSourceAutoConfiguration.class)
+@ConditionalOnClass(AuditClient.class)                 // library on classpath
+@EnableConfigurationProperties(AuditProps.class)
+public class AuditAutoConfiguration {
+    @Bean
+    @ConditionalOnBean(DataSource.class)               // only if a DataSource exists
+    @ConditionalOnMissingBean                          // user can override
+    AuditClient auditClient(DataSource ds, AuditProps p) { return new AuditClient(ds, p); }
+}
+// META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+// com.acme.audit.AuditAutoConfiguration
+```
+
+## 5. Trade-offs & Follow-ups
+- **Cost:** auto-configuration makes silent decisions, so you need conditions-report literacy and CI assertions. `validate` + Flyway adds migration discipline and slower dev setup. Failing fast on missing config means deploys fail loudly (the right trade).
+- **Q:** Your custom `@ConditionalOnBean(DataSource.class)` config never activates in one service but works in another. Explain the ordering problem, and how `@AutoConfiguration(after=...)`, `@AutoConfigureAfter`, and `@Import` change evaluation.
+- **Q:** Two starters on the classpath both define a `ObjectMapper` bean (via `@ConditionalOnMissingBean`). Which wins, and how do you reproduce and debug the resulting wrong JSON date format in production?
+
+---
+
+**Batch 3 done (spring Q1–Q4).** Say "continue" for Batch 4, the next four in `spring`: what happens when a Boot app runs (server and web traffic), two `main` classes, multiple environments and profiles, and bean scopes.
+
+
+---
+
+# BATCH 4 — spring Q5–Q10
+Covers: (5) What happens when a Boot app runs: server and web traffic, (6) Two `main` classes, (7+8) Multiple environments and the common-config approach, (9) Bean scopes, (10) `@Qualifier` vs `@Autowired`.
+
+---
+
+# Q5. What Happens When a Spring Boot App Runs: Server and Web Traffic
+
+## 1. Production Outage Scenario
+**Rolling deploy of `catalog-api` on K8s, 14:05.** Each deploy causes a burst of errors, though the app is "stateless" and has 10 replicas.
+
+- **Metrics:** ingress 502/504 rate goes from 0.01% to 2.3% for about 40 seconds on every rollout. Client logs show `connection reset by peer`. The pods log `Shutdown hook` only after requests were already dropped.
+- **On-call finding:** the `SIGTERM` reached the JVM while the pod was still in the Service endpoints, and in-flight requests were killed.
+
+## 2. Root Cause & Broken Code
+Without graceful shutdown, Tomcat stops accepting and kills active requests immediately. K8s also removes the pod from endpoints **asynchronously**, so the load balancer keeps sending traffic for a few seconds after `SIGTERM`.
+```yaml
+# BROKEN
+# application.yml: nothing for shutdown (older Boot default was immediate)
+# Deployment: default terminationGracePeriodSeconds, no preStop, readiness = same as liveness
+livenessProbe:  { httpGet: { path: /actuator/health, port: 8080 } }
+readinessProbe: { httpGet: { path: /actuator/health, port: 8080 } }
+```
+
+## 3. Staff-Level Fix
+```yaml
+server:
+  shutdown: graceful                      # stop accepting new connections, drain in-flight
+spring.lifecycle.timeout-per-shutdown-phase: 25s
+management:
+  endpoint.health.probes.enabled: true    # /actuator/health/liveness and /readiness
+  health.livenessstate.enabled: true
+  health.readinessstate.enabled: true
+```
+```yaml
+# Deployment
+spec:
+  terminationGracePeriodSeconds: 40       # > preStop + drain
+  containers:
+  - name: app
+    lifecycle:
+      preStop: { exec: { command: ["sh","-c","sleep 10"] } }   # let endpoints/ingress propagate removal
+    startupProbe:   { httpGet: { path: /actuator/health/liveness,  port: 8080 }, failureThreshold: 30, periodSeconds: 2 }
+    readinessProbe: { httpGet: { path: /actuator/health/readiness, port: 8080 }, periodSeconds: 5 }
+    livenessProbe:  { httpGet: { path: /actuator/health/liveness,  port: 8080 }, periodSeconds: 10 }
+```
+Order of events that is now guaranteed: `SIGTERM` → readiness goes `REFUSING_TRAFFIC` → preStop sleep (endpoints are removed) → Tomcat stops accepting → in-flight requests finish (up to 25s) → context closes → JVM exits. Pair this with a `PodDisruptionBudget` and `maxUnavailable: 0` / `maxSurge: 25%`.
+
+## 4. Concepts & Internals: the end-to-end boot and request flow
+**Startup (`SpringApplication.run`):**
+1. Create `SpringApplication`, deduce the web type (`SERVLET`/`REACTIVE`/`NONE`) from the classpath, and load `ApplicationContextInitializer`s and `ApplicationListener`s.
+2. Prepare the `Environment`: load `application.yml`, env vars, command-line args, and activate profiles.
+3. Create the `ApplicationContext` (`AnnotationConfigServletWebServerApplicationContext`).
+4. `refresh()`: component scan → register bean definitions → apply auto-configuration → instantiate singletons → **start the embedded Tomcat** (`ServletWebServerApplicationContext.onRefresh` creates the web server, and `finishRefresh` starts it, so the port opens after beans are ready).
+5. Run `CommandLineRunner`/`ApplicationRunner`, then publish `ApplicationReadyEvent` (readiness becomes `ACCEPTING_TRAFFIC`).
+
+**A web request (GET /products/42):**
+`Client → Ingress/LB → Tomcat NIO connector (Acceptor → Poller → worker thread from the pool) → Filter chain (Spring Security, CORS, logging) → DispatcherServlet → HandlerMapping (finds @GetMapping method) → HandlerInterceptor.preHandle → HandlerAdapter resolves arguments (@PathVariable, @RequestBody via HttpMessageConverters) → Controller → Service → Repository → return value → HttpMessageConverter writes JSON → postHandle/afterCompletion → response`. Exceptions go to `HandlerExceptionResolver`s, including `@ControllerAdvice`/`@ExceptionHandler`.
+
+Pseudo-code for the end-to-end GET (asked in the file):
+```java
+@RestController @RequestMapping("/products")
+class ProductController {
+    private final ProductService svc;
+    ProductController(ProductService svc) { this.svc = svc; }
+
+    @GetMapping("/{id}")
+    ResponseEntity<ProductDto> get(@PathVariable long id) {
+        return svc.find(id).map(ResponseEntity::ok)
+                  .orElse(ResponseEntity.notFound().build());
+    }
+}
+```
+**Capacity facts:** Tomcat default max threads 200, `max-connections` 8192, `accept-count` 100 (the OS backlog queue). Beyond those, new connections wait or are refused. For Java 21: `spring.threads.virtual.enabled=true` runs each request on a virtual thread.
+
+## 5. Trade-offs & Follow-ups
+- **Cost:** the preStop sleep and drain lengthen each rollout (about 35s per pod), and the grace period must be tuned per service. Long-running requests (uploads, SSE) can still be cut at the timeout.
+- **Q:** A downstream service hangs and all 200 Tomcat threads block. Liveness uses the same `/health` that calls the DB, so K8s kills healthy pods and makes the outage worse. How should liveness and readiness differ, and what should *never* be in a liveness check?
+- **Q:** Compare Tomcat thread-per-request, virtual threads, and WebFlux/Netty under 10k concurrent slow clients. Where does each saturate (threads, memory, connection pool, downstream)?
+
+---
+
+# Q6. Spring Boot with Two Main Classes
+
+## 1. Production Outage Scenario
+**Monolith split into `api` and `batch`, same Maven module, 03:00.** After a release, the API pods restart every few minutes, and the nightly **settlement batch ran inside every API pod at once**.
+
+- **Metrics:** DB lock waits spike, duplicate settlement rows, `CrashLoopBackOff` on 1 of 3 environments.
+- **Build log:** `Unable to find a single main class from the following candidates [com.acme.ApiApplication, com.acme.batch.BatchApplication]` in one environment, and in another the plugin picked the wrong one.
+
+## 2. Root Cause & Broken Code
+Two `@SpringBootApplication` classes in one jar. `spring-boot-maven-plugin:repackage` must know which one to put in `Start-Class`; with a vague setup it fails or picks one. Even when it works, both classes live under a common package, so `@ComponentScan` from either one finds the other's `@Configuration`, `@Scheduled` and `@Component` beans.
+```java
+package com.acme;
+@SpringBootApplication public class ApiApplication { ... }
+
+package com.acme.batch;
+@SpringBootApplication
+public class BatchApplication { ... }             // sub-package of com.acme
+
+@Component class SettlementJob { @Scheduled(cron="0 0 3 * * *") void run() { ... } }  // in API pods too
+```
+
+## 3. Staff-Level Fix
+Preferred: **one deployable per main class**, as separate modules.
+```
+acme/
+ ├── common/   (domain, shared libs)
+ ├── api/      (@SpringBootApplication ApiApplication)
+ └── batch/    (@SpringBootApplication BatchApplication)
+```
+If you must keep one jar, make the choice explicit:
+```xml
+<plugin>
+  <groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId>
+  <configuration><mainClass>com.acme.api.ApiApplication</mainClass></configuration>
+</plugin>
+```
+```bash
+# run the other one deliberately
+java -cp app.jar -Dloader.main=com.acme.batch.BatchApplication org.springframework.boot.loader.launch.PropertiesLauncher
+```
+Guard jobs by profile or condition so scanning cannot activate them accidentally:
+```java
+@Component @Profile("batch")
+class SettlementJob { ... }
+```
+Deploy the batch as a K8s `CronJob` (one run, exit code) with `spring.main.web-application-type=none`, instead of an in-process `@Scheduled` in a multi-replica Deployment. If it must be `@Scheduled`, use **ShedLock** so only one instance runs.
+
+## 4. Concepts & Internals
+- `java -jar` runs `JarLauncher`, which reads `Start-Class` from `MANIFEST.MF` (set by the repackage goal). That is the class whose `main` runs. Only that class's `SpringApplication.run` happens, so the other `@SpringBootApplication` class is just an ordinary `@Configuration` class that component scanning picks up (if it is in a scanned package). It does **not** start a second context.
+- `@SpringBootApplication` scans its own package and sub-packages. Put each app's main class in its own **non-overlapping** package root, or restrict with `scanBasePackages` and `@ComponentScan(excludeFilters=…)`.
+- Example: `com.acme.ApiApplication` scans `com.acme.**`, including `com.acme.batch.BatchApplication` and `SettlementJob`. Moving to `com.acme.api` and `com.acme.batch` removes the overlap.
+
+## 5. Trade-offs & Follow-ups
+- **Cost:** separate modules mean more build/pipeline config and shared-library versioning. Per-main-class images multiply artifacts. CronJob scheduling loses the in-app visibility that `@Scheduled` gave you, so add metrics for the job's last success.
+- **Q:** The CronJob pod is killed halfway through settlement and K8s retries it. How do you make the job restartable and idempotent (checkpointing in Spring Batch `JobRepository`, unique business keys, `concurrencyPolicy: Forbid`)?
+- **Q:** ShedLock uses a DB row lock with a `lockAtMostFor`. What happens if the job runs longer than `lockAtMostFor`, or the pod holding the lock has a GC pause longer than that?
+
+---
+
+# Q7 + Q8. Multiple Environments: Profiles, and the Common-Config Approach
+
+## 1. Production Outage Scenario
+**Payments service, Tuesday 10:12.** A new cluster is created from a copy of the dev manifests. `SPRING_PROFILES_ACTIVE` is not set.
+
+- **Symptoms:** pods are healthy, but 100% of card payments "succeed" with no money moving. `payment.gateway=mock` logs show up, and the stock `application.yml` pointing at the dev DB is used. 2,300 orders are shipped without payment.
+- **Alert source:** finance reconciliation, not monitoring.
+
+## 2. Root Cause & Broken Code
+Default values in the base file are dev-friendly (a mock gateway, localhost DB), and prod configuration relies on a profile being switched on. A missing env var silently falls back to the unsafe default. A prod secret was also committed in `application-prod.yml`.
+```yaml
+# application.yml (BROKEN: unsafe default is the base)
+payment:
+  gateway: mock
+spring.datasource:
+  url: jdbc:postgresql://localhost:5432/dev
+  password: devpass
+---
+# application-prod.yml, committed to git
+spring.datasource.password: Pr0dS3cret!
+```
+```java
+@Bean @ConditionalOnProperty(name="payment.gateway", havingValue="mock", matchIfMissing = true)
+PaymentGateway mock() { ... }
+```
+
+## 3. Staff-Level Fix
+**Principle:** common config in one file, environment differences externalized, and *the safe behavior is the default*; unsafe things require an explicit opt-in.
+```yaml
+# application.yml: environment-agnostic defaults ONLY
+spring:
+  application.name: payments
+  config.import: optional:configtree:/etc/config/   # K8s ConfigMap/Secret mounted as files
+  profiles.group:
+    prod: [ "cloud", "secure" ]
+payment:
+  gateway: ${PAYMENT_GATEWAY}          # NO default → startup fails if absent
+spring.datasource:
+  url: ${DB_URL}
+  username: ${DB_USER}
+  password: ${DB_PASSWORD}
+---
+spring.config.activate.on-profile: local
+payment.gateway: mock
+spring.datasource.url: jdbc:h2:mem:dev
+```
+```java
+@Configuration
+class GatewayConfig {
+    @Bean @Profile("!prod")  PaymentGateway mock()   { return new MockGateway(); }
+    @Bean @Profile("prod")   PaymentGateway stripe(StripeProps p) { return new StripeGateway(p); }
+}
+
+@ConfigurationProperties("payment") @Validated
+record StripeProps(@NotBlank String apiKey, @NotBlank String baseUrl) {}
+
+// Fail fast if the profile is wrong for the environment
+@Component
+class EnvGuard implements ApplicationRunner {
+    EnvGuard(Environment env, @Value("${APP_ENV}") String appEnv) {
+        if ("prod".equals(appEnv) && !env.acceptsProfiles(Profiles.of("prod")))
+            throw new IllegalStateException("APP_ENV=prod but profile prod is not active");
+    }
+    public void run(ApplicationArguments a) {}
+}
+```
+Kubernetes: non-secret values come from a `ConfigMap`, secrets from the `Secret` (or External Secrets Operator syncing AWS Secrets Manager), injected as env vars or mounted files, with **one immutable image promoted across environments** (build once, configure per environment).
+
+For many microservices: **Spring Cloud Config Server** (Git-backed, `{application}-{profile}.yml`, `@RefreshScope` / Spring Cloud Bus for refresh), or simply GitOps (Helm values per env) and no config server. Prefer GitOps unless you need runtime refresh.
+
+## 4. Concepts & Internals
+**Property precedence (highest wins), simplified:** command-line args → `SPRING_APPLICATION_JSON` → OS env vars → `application-{profile}.yml` outside the jar → `application-{profile}.yml` inside the jar → `application.yml` outside → `application.yml` inside → `@PropertySource` → defaults. Relaxed binding maps `SPRING_DATASOURCE_URL` → `spring.datasource.url`.
+
+**`@Profile`:** a bean is registered only if the profile expression matches (`@Profile("prod & !eu")`). Profile groups (`spring.profiles.group.prod=...`) activate several profiles together. `spring.config.activate.on-profile` activates a YAML document by profile.
+
+Example: `APP_ENV=prod`, `SPRING_PROFILES_ACTIVE=prod`, `DB_URL` from the Secret → `application.yml` binds, `@Profile("prod")` Stripe gateway is created, and no mock bean exists to be picked up.
+
+## 5. Trade-offs & Follow-ups
+- **Cost:** no defaults means local developers need a `local` profile or `.env` setup, so there is onboarding friction. Config Server adds a runtime dependency (a SPOF unless HA, plus a bootstrap-time failure path). Many profile combinations are hard to test, so test the effective config per environment in CI.
+- **Q:** A secret was rotated in AWS Secrets Manager. How do pods pick it up without a restart (`@RefreshScope` limits, Secrets Store CSI driver with rotation, reloader sidecar), and what breaks in a Hikari pool holding the old password?
+- **Q:** A feature flag differs per environment *and per customer*. Why is that no longer a profile or a property file problem, and what do you use instead (a flag service such as Unleash or LaunchDarkly, AWS AppConfig)?
+
+---
+
+# Q9. Bean Scopes
+
+## 1. Production Outage Scenario
+**Customer portal, 16:30.** Support gets: "I can see someone else's invoices".
+
+- **Metrics:** none of the usual ones fire: no 5xx, no latency change. The signal is a spike in security-incident tickets, and a trace shows a request returning another user's `customerId`.
+- **Impact:** a P0 data leak. Rolled back within 20 minutes.
+
+## 2. Root Cause & Broken Code
+A **singleton** bean (the default) held **per-request state in an instance field**. All request threads share it, so there is a race.
+```java
+// BROKEN
+@Service                                   // singleton
+public class InvoiceService {
+    private Long currentCustomerId;        // shared mutable state
+
+    public List<Invoice> mine(Long customerId) {
+        this.currentCustomerId = customerId;           // thread A sets 1
+        return repo.findByCustomer(this.currentCustomerId);  // thread B set 2 in between → A reads 2
+    }
+}
+```
+
+## 3. Staff-Level Fix
+Make singletons **stateless**; pass state as arguments or locals.
+```java
+@Service
+public class InvoiceService {
+    private final InvoiceRepository repo;
+    public InvoiceService(InvoiceRepository repo) { this.repo = repo; }
+
+    public List<Invoice> mine(long customerId) { return repo.findByCustomer(customerId); }
+}
+```
+If you genuinely need per-request context, use a request-scoped proxy or pass it explicitly:
+```java
+@Component
+@RequestScope                              // = @Scope(value="request", proxyMode=TARGET_CLASS)
+class CurrentUser {
+    private final Long id;
+    CurrentUser(HttpServletRequest req) { this.id = extractUserId(req); }
+    Long id() { return id; }
+}
+
+@Service
+class InvoiceService {
+    private final CurrentUser user;        // injects a proxy, resolved per request
+    InvoiceService(CurrentUser user) { this.user = user; }
+}
+```
+For prototype beans inside a singleton, inject a provider so each call gets a fresh instance:
+```java
+@Service class ReportService {
+    private final ObjectProvider<ReportBuilder> builders;   // prototype-scoped
+    ReportService(ObjectProvider<ReportBuilder> b) { this.builders = b; }
+    Report build() { return builders.getObject().build(); }
+}
+```
+Add a test that fails when singletons have non-final mutable fields (an ArchUnit rule, or review via SpotBugs/Error Prone).
+
+## 4. Concepts & Internals
+| Scope | Instances | Notes |
+|---|---|---|
+| `singleton` (default) | One per container | Must be thread-safe. Lifecycle is managed fully (init and destroy) |
+| `prototype` | New on every lookup | Spring does **not** call destroy callbacks. A prototype injected into a singleton is created once |
+| `request` | One per HTTP request | Web-aware, needs a scoped proxy to be injected into singletons |
+| `session` | One per HTTP session | Memory grows with sessions, and must be serializable for session replication |
+| `application` | One per `ServletContext` | Like singleton, but per web app context |
+| `websocket` | One per WebSocket session | |
+
+**Scoped proxy:** Spring injects a CGLIB proxy into the singleton. On each method call, the proxy looks up the real target from the current `RequestAttributes` (a `ThreadLocal`). Example: `InvoiceService` (singleton) calls `user.id()` → the proxy resolves the `CurrentUser` bound to the current thread's request → returns the right ID.
+
+**Singleton ≠ GoF Singleton:** it is one instance per container (and per bean definition), not per JVM or per class loader.
+
+## 5. Trade-offs & Follow-ups
+- **Cost:** request-scoped proxies add overhead (a proxy and a lookup per call) and fail outside a request thread (`@Async`, Kafka listener, a scheduler: `No thread-bound request found`). Statelessness pushes state into the DB, cache or call arguments, with some boilerplate.
+- **Q:** Your request-scoped bean is used inside a `@Async` method or a `CompletableFuture` and throws or leaks. Why do `ThreadLocal`s and `RequestContextHolder` not propagate, and how do you propagate context (a `TaskDecorator`, Micrometer context-propagation, `ScopedValue` with virtual threads)?
+- **Q:** What are the thread-safety implications of a singleton holding a `HashMap` cache or a non-thread-safe `SimpleDateFormat`? Show a safe alternative with `ConcurrentHashMap`/`Caffeine`/`DateTimeFormatter`.
+
+---
+
+# Q10. `@Qualifier` vs `@Autowired`
+
+## 1. Production Outage Scenario
+**Checkout, 11:50.** A shared library jar upgrade adds a new `SandboxPaymentGateway` annotated `@Primary` for its own integration tests, and it is not excluded from the production classpath by the build.
+
+- **Metrics:** payment success rate stays at 99.9%, but settlement from the processor shows zero transactions for 2 hours. Order value of ₹38 lakh was "paid" against the sandbox.
+- **No exception was thrown**, so no alert fired.
+
+## 2. Root Cause & Broken Code
+`@Autowired` resolves by **type**. With two candidates, `@Primary` silently wins everywhere. The service did not say *which* gateway it wanted.
+```java
+// shared-lib (BROKEN: test stub in main code)
+@Component @Primary
+public class SandboxPaymentGateway implements PaymentGateway { ... }
+
+// app
+@Component public class StripeGateway implements PaymentGateway { ... }
+
+@Service
+class CheckoutService {
+    @Autowired PaymentGateway gateway;        // picks the @Primary: the sandbox
+}
+```
+
+## 3. Staff-Level Fix
+```java
+@Configuration
+class GatewayConfig {
+    @Bean @Qualifier("card")  PaymentGateway stripe(StripeProps p)   { return new StripeGateway(p); }
+    @Bean @Qualifier("upi")   PaymentGateway upi(UpiProps p)         { return new UpiGateway(p); }
+}
+
+@Service
+class CheckoutService {
+    private final PaymentGateway card;
+    private final Map<String, PaymentGateway> byName;     // strategy selection by bean name
+
+    CheckoutService(@Qualifier("card") PaymentGateway card,
+                    Map<String, PaymentGateway> byName) { ... }
+}
+```
+Type-safe custom qualifier (no string typos):
+```java
+@Target({FIELD, PARAMETER, METHOD, TYPE}) @Retention(RUNTIME) @Qualifier
+public @interface Card {}
+
+@Bean @Card PaymentGateway stripe(...) {...}
+CheckoutService(@Card PaymentGateway gw) {...}
+```
+Hygiene: test doubles live in `src/test`, or behind `@Profile("test")` / `@ConditionalOnProperty`. Never put `@Primary` in a shared library. Add a startup assertion that the active gateway class is the expected one, and an Actuator `info` entry showing it.
+
+## 4. Concepts & Internals
+`@Autowired` and `@Qualifier` are **not alternatives** to each other; they do different jobs:
+- **`@Autowired`**: *"inject a dependency"* (resolved by type). Works on constructors, fields, setters, and methods. `required=false` or `Optional<T>`/`ObjectProvider<T>` makes it optional.
+- **`@Qualifier`**: *"narrow which candidate"*, used together with `@Autowired`. It matches a bean name or a qualifier value.
+- **`@Primary`**: *"default choice"* among candidates (a bean-side hint). **`@Resource`** (Jakarta) resolves **by name first**, then by type.
+
+**Resolution algorithm in `DefaultListableBeanFactory.doResolveDependency`:** find all beans matching the type → if more than one: (1) a `@Qualifier` match, (2) `@Primary`, (3) `@Priority` (highest), (4) fall back to the injection point's **name** matching a bean name → otherwise `NoUniqueBeanDefinitionException`.
+
+Example: beans `stripeGateway`, `upiGateway`. `@Autowired PaymentGateway stripeGateway;` works through step (4) (name fallback). Renaming the field to `gateway` fails startup with `NoUniqueBeanDefinitionException`, which is the *good* failure. The dangerous case is a `@Primary` that makes it succeed silently.
+
+## 5. Trade-offs & Follow-ups
+- **Cost:** string qualifiers are refactor-unsafe (use custom annotations or enums), and a `Map<String, T>` strategy lookup uses bean names as an implicit API. `@Primary` is convenient but non-local: a distant class can change behavior everywhere.
+- **Q:** You need two instances of the same class with different config (two `RestClient`s, two `DataSource`s: primary and read-replica). How do you wire them, and how do you make `@Transactional(readOnly = true)` route to the replica (`AbstractRoutingDataSource`)? What breaks with replication lag?
+- **Q:** What is the difference between `@Autowired` on a `List<PaymentGateway>` vs `Map<String, PaymentGateway>` vs `ObjectProvider<PaymentGateway>`, in ordering guarantees, laziness, and error behavior when no beans exist?
+
+---
+
+**Batch 4 done (spring Q5–Q10).** Say "continue" for Batch 5, the next group in `spring`: IoC container (Q28, the "tricky" one), microservice design patterns (Q30), authentication vs authorization (Q32), and Spring Security internals (Q33).
+
+
+---
+
+# FOLLOW-UP ANSWERS: spring Q1–Q10 (Batches 3 and 4)
+
+## Q1 follow-ups
+
+**Q1a. 40 pods × pool 30 = 1,200 connections vs Postgres `max_connections=500`?**
+Past 500, Postgres refuses with `FATAL: sorry, too many clients already`. Pods fail to get connections, and `connection-timeout` errors cascade. Even below the limit, hundreds of active backends hurt: each is a process with memory, and throughput falls past roughly `cores × 2–4` active queries.
+
+Budget the pool from the DB, not per pod:
+```
+per_pod_pool = floor( (max_connections × 0.8 − reserved_for_admin/jobs) / max_pods )
+             = floor( (500 × 0.8 − 20) / 40 ) = 9   → use 8-10, including HPA max replicas
+```
+Fixes: (1) smaller pools sized for the maximum replica count, (2) a pooler in front: **PgBouncer** (transaction mode) or **RDS Proxy**, so thousands of client connections share ~50 server connections.
+```yaml
+spring.datasource.hikari:
+  maximum-pool-size: 10
+  minimum-idle: 10
+  connection-timeout: 2000
+```
+```ini
+; pgbouncer.ini
+pool_mode = transaction
+default_pool_size = 40
+max_client_conn = 2000
+```
+Transaction pooling breaks session state: session-level advisory locks, `SET` statements, `LISTEN/NOTIFY`, and (in older drivers) server-side prepared statements, so set `prepareThreshold=0` in the JDBC URL.
+
+**Q1b. With virtual threads is the pool of 10 still the bottleneck? What new failure appears?**
+Yes. Virtual threads make *threads* cheap, but concurrency is still capped by the **JDBC pool** and by downstream capacity, so requests queue at Hikari. Tomcat's thread limit stops mattering, so 10,000 concurrent requests can now all be "in flight", which moves the pressure downstream.
+
+New failure modes:
+- **Unbounded concurrency** into a downstream or the DB, which causes timeouts and a retry storm.
+- **Pinning:** on Java 21, a virtual thread that blocks inside `synchronized` (or a native call) pins its carrier thread. A few pinned threads can starve the carrier pool. Fixed by JEP 491 in JDK 24.
+- `ThreadLocal`-heavy code uses more memory per virtual thread.
+```yaml
+spring.threads.virtual.enabled: true
+```
+```java
+@Service
+class PricingClient {
+    private final Semaphore bulkhead = new Semaphore(50);          // max 50 concurrent calls downstream
+    Quote quote(Order o) throws InterruptedException {
+        if (!bulkhead.tryAcquire(200, TimeUnit.MILLISECONDS)) throw new TooBusyException();
+        try { return http.get(o); } finally { bulkhead.release(); }
+    }
+}
+// or Resilience4j: @Bulkhead(name="pricing", type = Bulkhead.Type.SEMAPHORE)
+```
+Use `ReentrantLock` instead of `synchronized` around blocking I/O on Java 21, and diagnose with `-Djdk.tracePinnedThreads=full`.
+
+## Q2 follow-ups
+
+**Q2a. A singleton needs a fresh prototype or request-scoped dependency per call?**
+Constructor injection resolves once, so the singleton keeps the same instance forever. Options:
+```java
+// 1) ObjectProvider (preferred): explicit and testable
+@Service class ReportService {
+    private final ObjectProvider<ReportBuilder> builders;
+    ReportService(ObjectProvider<ReportBuilder> b) { this.builders = b; }
+    Report build() { return builders.getObject().build(); }     // new prototype each call
+}
+
+// 2) @Lookup: Spring overrides the method via CGLIB
+@Service abstract class ReportService2 {
+    @Lookup protected abstract ReportBuilder newBuilder();
+    Report build() { return newBuilder().build(); }
+}
+
+// 3) Scoped proxy: injects a proxy that resolves per call
+@Component @Scope(value = "prototype", proxyMode = ScopedProxyMode.TARGET_CLASS)
+class ReportBuilder { ... }
+```
+Costs: `ObjectProvider` couples your code to Spring types (small). `@Lookup` needs a non-final, CGLIB-proxyable class. A scoped proxy hides the lookup (each *method call* on the proxy creates a new prototype, which surprises people who expect one instance across several calls) and adds proxy overhead. For per-request state, `request` scope plus a proxy is the standard approach.
+
+**Q2b. `@Autowired List<Handler>` ordering and resolution?**
+```java
+public interface Handler { boolean supports(Event e); void handle(Event e); }
+
+@Component @Order(1) class AuditHandler implements Handler { ... }
+@Component @Order(2) class EmailHandler implements Handler { ... }
+@Component @Order(Ordered.LOWEST_PRECEDENCE) class FallbackHandler implements Handler { ... }
+
+@Service
+class Dispatcher {
+    private final List<Handler> handlers;                   // sorted by @Order / Ordered / @Priority
+    Dispatcher(List<Handler> handlers) { this.handlers = handlers; }
+    void dispatch(Event e) { handlers.stream().filter(h -> h.supports(e)).forEach(h -> h.handle(e)); }
+}
+```
+- Ordering: `Ordered.getOrder()` or `@Order` (lower value first); beans with none sort last, in registration order. `@Priority` is the JSR-250 equivalent.
+- Single-type injection with several candidates: `@Qualifier` → `@Primary` → `@Priority` → field/parameter-name match → `NoUniqueBeanDefinitionException` (see Q10).
+- For a collection injection point, **all** matches are injected, and no uniqueness is needed.
+
+## Q3 follow-ups
+
+**Q3a. Sizing memory and CPU for a Boot container on K8s?**
+```yaml
+resources:
+  requests: { cpu: "1",    memory: "1Gi" }
+  limits:   {              memory: "1Gi" }        # memory request = limit; no CPU limit (or a generous one)
+env:
+- name: JAVA_TOOL_OPTIONS
+  value: >-
+    -XX:MaxRAMPercentage=65 -XX:InitialRAMPercentage=65
+    -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m
+    -XX:+ExitOnOutOfMemoryError -XX:+UseG1GC
+```
+The heap is only part of the footprint. The JVM also needs metaspace, code cache, thread stacks (about 1 MB × threads), direct buffers (Netty/NIO), and GC structures. Rule: **heap ≈ 60–70% of the container limit**, since 75% is the upper edge for small containers. If the total exceeds the limit, the kernel OOM-killer sends `SIGKILL` (exit 137), with no Java stack trace.
+
+CPU: a JVM sizes thread pools and GC threads from the CPU count it sees. A hard CPU limit causes **CFS throttling**: JIT compilation and GC threads burst during warm-up, hit the quota, and stall, so the p99 spikes after each deploy. Prefer a request without a limit, or a limit ≥ 2 cores, and use a `startupProbe` for the warm-up window. Verify with `container_cpu_cfs_throttled_periods_total` and `-Xlog:gc`.
+
+**Q3b. Zero-downtime migration: HTTP sessions, scheduled jobs, DB?**
+- **Sessions:** externalize them: `spring-session-data-redis` (or JDBC) so any pod can serve any user, or go stateless with JWTs. Use sticky sessions only as a temporary bridge. Session objects must be serializable, and their class versions must be compatible across the rolling deploy.
+- **Scheduled jobs:** run once per cluster: ShedLock or a K8s CronJob.
+- **DB:** expand/contract migrations (add column → deploy code that writes both → backfill → switch reads → drop old), with Flyway, so old and new pods work on the same schema.
+```java
+@Configuration @EnableRedisHttpSession(maxInactiveIntervalInSeconds = 1800)
+class SessionConfig {}
+```
+```java
+@Scheduled(cron = "0 0 3 * * *")
+@SchedulerLock(name = "settlement", lockAtMostFor = "PT55M", lockAtLeastFor = "PT1M")
+void settle() { ... }
+```
+Run old and new side by side behind the load balancer (blue/green or rolling with `maxUnavailable: 0`), with readiness gating, and only then retire the old WARs.
+
+## Q4 follow-ups
+
+**Q4a. `@ConditionalOnBean(DataSource.class)` works in one service but never activates in another?**
+`@ConditionalOnBean` is evaluated **at the moment the configuration class's bean definitions are registered**, using only the bean definitions registered so far. If the configuration is processed *before* the `DataSource` definition exists (user `@Configuration` classes are processed in component-scan order, auto-configurations are deferred and ordered), the condition sees nothing and silently does not match. In the working service the order happened to be favorable.
+
+Fixes:
+```java
+// 1) Make it an auto-configuration with explicit ordering
+@AutoConfiguration(after = DataSourceAutoConfiguration.class)
+class AuditAutoConfiguration {
+    @Bean @ConditionalOnBean(DataSource.class)
+    AuditClient auditClient(DataSource ds) { return new AuditClient(ds); }
+}
+// registered in META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+
+// 2) Don't depend on ordering: use ObjectProvider
+@Bean AuditClient auditClient(ObjectProvider<DataSource> ds) {
+    return ds.getIfAvailable(() -> null) == null ? AuditClient.noop() : new AuditClient(ds.getObject());
+}
+
+// 3) @ConditionalOnSingleCandidate(DataSource.class) when you need exactly one
+```
+`@Import` ordering does not fix this reliably. Use the `--debug` conditions report to see "did not match: @ConditionalOnBean ... no beans of type DataSource found".
+
+**Q4b. Two starters define `ObjectMapper`: which wins, and how do you debug wrong JSON dates?**
+Boot's `JacksonAutoConfiguration` defines an `ObjectMapper` that is `@ConditionalOnMissingBean`. A library that declares its **own unconditional** `ObjectMapper` bean makes Boot's back off, so Boot's defaults are lost (`WRITE_DATES_AS_TIMESTAMPS=false`, `FAIL_ON_UNKNOWN_PROPERTIES=false`, modules like `JavaTimeModule`). Dates then serialize as numeric arrays or timestamps. User and library `@Configuration` beans are registered before auto-configuration, so they win. If two non-conditional mappers exist, you get `NoUniqueBeanDefinitionException` unless one is `@Primary`.
+
+Debugging:
+```bash
+curl localhost:8080/actuator/beans | jq '.contexts[].beans | to_entries[] | select(.key|test("objectMapper"))'
+java -jar app.jar --debug | grep -A3 JacksonAutoConfiguration   # "did not match: @ConditionalOnMissingBean"
+```
+Reproduce with a context runner:
+```java
+class JacksonWiringTest {
+    private final ApplicationContextRunner runner = new ApplicationContextRunner()
+        .withConfiguration(AutoConfigurations.of(JacksonAutoConfiguration.class))
+        .withUserConfiguration(LibConfig.class);                   // the suspect library config
+
+    @Test void datesAreIso() {
+        runner.run(ctx -> {
+            var json = ctx.getBean(ObjectMapper.class).writeValueAsString(Instant.EPOCH);
+            assertThat(json).isEqualTo("\"1970-01-01T00:00:00Z\"");
+        });
+    }
+}
+```
+Fix: never define your own `ObjectMapper`. Customize Boot's:
+```java
+@Bean Jackson2ObjectMapperBuilderCustomizer jackson() {
+    return b -> b.featuresToDisable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+}
+```
+
+## Q5 follow-ups
+
+**Q5a. Liveness vs readiness: what must never be in liveness?**
+- **Liveness** answers "is this process broken beyond self-recovery?" (a deadlock, a corrupted state). The failing action is a **restart**.
+- **Readiness** answers "should this pod get traffic right now?" The failing action is **removal from the Service endpoints**, with no restart.
+
+Never put **downstream dependencies** (DB, Kafka, other services) in liveness. If the DB is down, K8s restarts every pod simultaneously, which prolongs the outage and creates a thundering herd on reconnect. Put at most *critical, local* dependencies in readiness, and be careful there too, because if every pod goes unready together, you get a full outage (consider letting readiness depend only on the pod's own state plus a circuit-breaker state).
+```yaml
+management:
+  endpoint.health:
+    probes.enabled: true
+    group:
+      liveness:  { include: livenessState }                       # nothing else
+      readiness: { include: readinessState, additional-path: "server:/ready" }
+```
+```java
+// Take the pod out of rotation during a long local operation without restarting
+@Autowired ApplicationEventPublisher pub;
+void startMaintenance() { AvailabilityChangeEvent.publish(pub, this, ReadinessState.REFUSING_TRAFFIC); }
+```
+Add a `startupProbe` so a slow boot is not killed by liveness.
+
+**Q5b. Tomcat vs virtual threads vs WebFlux under 10k slow clients**
+| | Platform threads (Tomcat) | Virtual threads | WebFlux (Netty) |
+|---|---|---|---|
+| Concurrency model | 1 thread per request (default 200) | 1 cheap virtual thread per request | Few event-loop threads (≈ cores) |
+| 10k slow clients | Threads exhausted at 200, then the accept queue (`accept-count`), then refused | All 10k served; memory per request is small | All served, minimal memory |
+| First bottleneck | Thread pool | **DB pool or downstream** | Any blocking call stalls the event loop |
+| Code style | Blocking, simple | Blocking, simple | Reactive (Mono/Flux), steep learning curve |
+| Danger | Thread starvation, queueing | Pinning, unbounded downstream load | Accidental blocking (JDBC, `Thread.sleep`) |
+
+```yaml
+# virtual threads: minimal change, keeps blocking code
+spring.threads.virtual.enabled: true
+server.tomcat.max-connections: 20000
+```
+```java
+// WebFlux: never block inside
+@GetMapping("/p/{id}")
+Mono<Product> get(@PathVariable String id) {
+    return webClient.get().uri("/inv/{id}", id).retrieve().bodyToMono(Product.class)
+                    .timeout(Duration.ofSeconds(1));
+}
+```
+For most Boot teams on JDK 21+, virtual threads give the best capacity-per-effort. Choose WebFlux for streaming and backpressure-heavy workloads.
+
+## Q6 follow-ups
+
+**Q6a. A CronJob pod is killed halfway through settlement: how do you make it restartable and idempotent?**
+```java
+@Bean Job settlementJob(JobRepository repo, Step step) {
+    return new JobBuilder("settlementJob", repo).start(step).build();
+}
+@Bean Step step(JobRepository repo, PlatformTransactionManager tx,
+                ItemReader<Txn> reader, ItemWriter<Txn> writer) {
+    return new StepBuilder("settle", repo)
+        .<Txn, Txn>chunk(500, tx)                // commit boundary → restart resumes after the last committed chunk
+        .reader(reader).writer(writer)
+        .faultTolerant().retryLimit(3).retry(TransientDataAccessException.class)
+        .build();
+}
+// writer: idempotent
+// INSERT INTO settlement(txn_id, ...) VALUES (...) ON CONFLICT (txn_id) DO NOTHING
+```
+- **Spring Batch `JobRepository`** persists step execution context (reader position), so a restart with the *same job parameters* (`runDate=2026-12-16`) resumes instead of starting over.
+- The writer is an **upsert on a natural key**, so a re-run of a chunk cannot double-post.
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid          # never overlap
+  startingDeadlineSeconds: 600
+  jobTemplate:
+    spec:
+      backoffLimit: 3                # K8s retries a failed pod
+      activeDeadlineSeconds: 3000
+      template: { spec: { restartPolicy: OnFailure } }
+```
+Plus alert on "no successful run in 25h".
+
+**Q6b. ShedLock `lockAtMostFor` too short, or a GC pause longer than it?**
+ShedLock is a **best-effort lock with a lease**, not a strict mutex. If the job outlives `lockAtMostFor`, the lock row expires and another node starts the same job, so two run at once. The same happens if the holder pauses (GC, node freeze) longer than the lease and then continues working.
+
+Mitigations:
+- Set `lockAtMostFor` comfortably above the max runtime (not the average), and set `lockAtLeastFor` to avoid immediate re-runs from clock skew.
+- Make the job **idempotent** regardless.
+- For correctness-critical work, add a **fencing token** checked at the write.
+```java
+@SchedulerLock(name = "settlement", lockAtMostFor = "PT2H", lockAtLeastFor = "PT5M")
+@Scheduled(cron = "0 0 3 * * *")
+void settle() {
+    long fence = fencing.next("settlement");              // monotonically increasing (DB sequence)
+    for (Batch b : batches()) {
+        int n = jdbc.update("""
+            UPDATE settlement_batch SET status='DONE', fence=? WHERE id=? AND fence < ?""", fence, b.id(), fence);
+        if (n == 0) return;                               // a newer run took over; stop immediately
+    }
+}
+```
+For true mutual exclusion, use a DB row lock held for the job's duration (`SELECT ... FOR UPDATE`), Postgres advisory locks, or a consensus-based lock (ZooKeeper/etcd lease with fencing).
+
+## Q7 + Q8 follow-ups
+
+**Q7a. A secret was rotated in AWS Secrets Manager: how do pods pick it up without a restart, and what breaks in Hikari?**
+Pods read the secret at startup, so a rotation changes it under a running pool. Existing connections stay valid (authenticated at connect time), but **every new connection** (pool growth, `max-lifetime` recycling) uses the old password and fails once the old one is revoked.
+
+Approaches:
+1. **Two-user (alternating) rotation** in Secrets Manager: rotate user A while B stays valid, so there is a grace period where both work.
+2. **Rolling restart on change:** Secrets Store CSI driver with rotation, plus Reloader to roll the Deployment.
+3. **Live refresh:** the AWS Advanced JDBC Wrapper (secrets-manager plugin) fetches current credentials when creating connections. Spring Cloud's `@RefreshScope` does not safely rebuild a `DataSource` with active connections.
+4. A short `max-lifetime` (for example 15 min) so the pool turns over soon after rotation.
+```yaml
+# Stakater Reloader: restart when the Secret changes
+metadata:
+  annotations:
+    secret.reloader.stakater.com/reload: "payments-db"
+```
+```yaml
+spring:
+  config.import: "aws-secretsmanager:/prod/payments/db"     # Spring Cloud AWS: read at startup
+  datasource.hikari.max-lifetime: 900000
+```
+
+**Q7b. A flag differing per environment *and per customer*: why is it no longer config, and what do you use?**
+Configuration is **static per deployment**, while a flag is **evaluated at runtime against a context** (user id, tenant, plan, region, percentage rollout). Needs: per-customer targeting, instant changes without redeploy, gradual rollout, kill switch, audit trail. Use a flag service (Unleash, LaunchDarkly, Flagsmith, AWS AppConfig feature flags) behind the vendor-neutral **OpenFeature** API.
+```java
+@Service
+class CheckoutService {
+    private final Client flags = OpenFeatureAPI.getInstance().getClient();
+
+    boolean newPricing(String tenantId, String plan) {
+        var ctx = new MutableContext(tenantId).add("plan", plan).add("region", "ap-south-1");
+        return flags.getBooleanValue("new-pricing-engine", false, ctx);   // default OFF if the flag service is down
+    }
+}
+```
+Operational rules: default to the safe value on provider failure, cache evaluations locally, log which variant served each request, set an expiry/owner on every flag, and remove them after rollout (flag debt).
+
+## Q9 follow-ups
+
+**Q9a. A request-scoped bean in `@Async` or `CompletableFuture`: why does it fail, and how do you propagate context?**
+Request scope relies on `RequestContextHolder`, a `ThreadLocal` bound to the **servlet thread**. A pool thread has no such binding, so you get `IllegalStateException: No thread-bound request found`, or worse, a stale or another request's context if a pooled thread was reused (a leak).
+
+```java
+// 1) TaskDecorator: copy only the immutable data you need, not the request object (it may be recycled)
+@Bean ThreadPoolTaskExecutor executor() {
+    var ex = new ThreadPoolTaskExecutor();
+    ex.setCorePoolSize(8);
+    ex.setTaskDecorator(task -> {
+        var user = SecurityContextHolder.getContext().getAuthentication();
+        String traceId = MDC.get("traceId");
+        return () -> {
+            try { SecurityContextHolder.getContext().setAuthentication(user); MDC.put("traceId", traceId); task.run(); }
+            finally { SecurityContextHolder.clearContext(); MDC.clear(); }   // always clean pooled threads
+        };
+    });
+    return ex;
+}
+
+// 2) Micrometer context-propagation: registers ThreadLocal accessors (MDC, tracing, security)
+@Bean TaskDecorator ctxDecorator() { return new ContextPropagatingTaskDecorator(); }
+
+// 3) Best: pass values explicitly
+@Async void audit(String userId, Event e) { ... }
+
+// 4) Java 21+: ScopedValue (preview on 21, final in 25): immutable and inherited by structured concurrency
+static final ScopedValue<User> USER = ScopedValue.newInstance();
+ScopedValue.where(USER, user).run(() -> { /* all forked subtasks see USER */ });
+```
+Rule: do not let request-scoped beans cross threads. Pass plain data.
+
+**Q9b. Thread safety of a singleton with a `HashMap` cache or a `SimpleDateFormat`?**
+- `HashMap` under concurrent writes can lose updates, throw `ConcurrentModificationException`, or corrupt buckets (infinite loops in old JDKs).
+- `SimpleDateFormat` keeps parse state in a shared `Calendar`, so concurrent calls return wrong dates or throw `NumberFormatException`. A silent data bug.
+```java
+@Component
+class RateCache {
+    // simple: ConcurrentHashMap + atomic compute
+    private final ConcurrentHashMap<String, Rate> map = new ConcurrentHashMap<>();
+    Rate get(String ccy) { return map.computeIfAbsent(ccy, this::load); }   // load runs at most once per key
+
+    // production: bounded and expiring (avoids unbounded memory growth)
+    private final Cache<String, Rate> cache = Caffeine.newBuilder()
+        .maximumSize(10_000).expireAfterWrite(Duration.ofMinutes(5)).recordStats().build();
+    Rate get2(String ccy) { return cache.get(ccy, this::load); }
+
+    private static final DateTimeFormatter FMT = DateTimeFormatter.ISO_LOCAL_DATE;   // immutable, thread-safe
+    String fmt(LocalDate d) { return FMT.format(d); }
+    private Rate load(String ccy) { ... }
+}
+```
+Caveats: `computeIfAbsent` must not modify the same map inside the loader function, and holding a slow load there blocks that bin. Caffeine handles loading with per-key locking.
+
+## Q10 follow-ups
+
+**Q10a. Two instances of the same type (primary and read-replica `DataSource`): how to wire, and how to route `readOnly` transactions? What breaks with replica lag?**
+```java
+@Configuration
+class DbConfig {
+    @Bean @ConfigurationProperties("db.primary") HikariDataSource primary() { return new HikariDataSource(); }
+    @Bean @ConfigurationProperties("db.replica") HikariDataSource replica() { return new HikariDataSource(); }
+
+    @Bean @Primary
+    DataSource routing(@Qualifier("primary") DataSource p, @Qualifier("replica") DataSource r) {
+        var routing = new AbstractRoutingDataSource() {
+            @Override protected Object determineCurrentLookupKey() {
+                return TransactionSynchronizationManager.isCurrentTransactionReadOnly() ? "replica" : "primary";
+            }
+        };
+        routing.setTargetDataSources(Map.of("primary", p, "replica", r));
+        routing.setDefaultTargetDataSource(p);
+        routing.afterPropertiesSet();
+        return new LazyConnectionDataSourceProxy(routing);   // delays picking a connection until the first statement,
+    }                                                        // after the readOnly flag is known
+}
+
+@Transactional(readOnly = true) List<Order> list() { ... }   // → replica
+@Transactional                  void place(Order o) { ... }  // → primary
+```
+Replica lag problems: **read-your-writes violations** (a user places an order, is redirected to the order page, the replica has not applied it, so a 404/stale page). Mitigations: read from the primary for a short window after a write (a session flag or a "last write LSN" token), keep critical reads on the primary, and alert on `replica lag` seconds. Never mix read/write inside one `readOnly` transaction.
+
+**Q10b. `List<T>` vs `Map<String,T>` vs `ObjectProvider<T>` injection?**
+| | `List<T>` | `Map<String, T>` | `ObjectProvider<T>` |
+|---|---|---|---|
+| Content | All beans of type T | Bean name → bean | Lazy handle to 0..n beans |
+| Order | Sorted by `@Order` / `Ordered` / `@Priority` | Registration order (not sorted by `@Order`) | `orderedStream()` sorted; `stream()` unordered |
+| Timing | Resolved eagerly at injection | Eagerly | **Lazy**: resolved on `getObject()`/`stream()` |
+| No beans | **Fails** with `NoSuchBeanDefinitionException` if the injection point is required | Same | No failure: `getIfAvailable()` returns null, `stream()` is empty |
+```java
+@Service
+class Router {
+    Router(List<Handler> ordered,                         // pipeline
+           Map<String, Handler> byName,                   // strategy lookup: byName.get("emailHandler")
+           ObjectProvider<Handler> optional) {            // optional plug-in
+        Handler h = optional.getIfAvailable(NoopHandler::new);
+        optional.orderedStream().forEach(...);
+        optional.ifUnique(...);
+    }
+}
+```
+For optional collections, use `@Autowired(required = false)`, `Optional<List<T>>`, or `ObjectProvider`. Treat a Map's bean names as an implicit contract: prefer an explicit `Map<EventType, Handler>` built in a constructor.
+
+
+---
+
+# BATCH 5 — spring Q28, Q30, Q32, Q33, Q34
+Covers: (Q28) IoC container (the "tricky" one), (Q30) Microservice design patterns, (Q32) Authentication vs authorization, (Q33) Spring Security internals, (Q34) Cache.
+Follow-up answers are included inside each question (section 5).
+
+---
+
+# Q28. Explain the IoC Container (the tricky one)
+
+## 1. Production Outage Scenario
+**Ledger service, after a "harmless" refactor, 01:30.** Finance reports unbalanced books. Debits were written but the matching credits were not.
+
+- **Symptoms:** no exceptions in the logs, DB shows half-written transfers, `@Transactional` rollbacks never happen. p99 improved slightly after the release (nobody wondered why).
+- **One startup log line** nobody read: `Bean 'transferService' of type [TransferService] is not eligible for getting processed by all BeanPostProcessors (for example: not eligible for auto-proxying)`.
+
+## 2. Root Cause & Broken Code
+`@Transactional` is implemented by an AOP **proxy** created by a `BeanPostProcessor`. A custom `BeanPostProcessor` that injects a service forces that service to be created **before the proxy-creating post-processors are registered**, so the service is never wrapped. The annotation is present and silently ignored.
+```java
+// BROKEN
+@Configuration
+public class AuditConfig implements BeanPostProcessor {     // instance @Configuration + BPP
+    @Autowired private TransferService transferService;     // forces early creation, no proxy!
+
+    @Override public Object postProcessAfterInitialization(Object bean, String name) {
+        // ... some auditing logic
+        return bean;
+    }
+}
+
+@Service
+public class TransferService {
+    @Transactional
+    public void transfer(long from, long to, BigDecimal amt) {
+        debit(from, amt);
+        credit(to, amt);            // throws → debit is NOT rolled back: no transaction
+    }
+}
+```
+A second common way to get the same symptom is **self-invocation**: `this.transfer()` inside the same class bypasses the proxy.
+
+## 3. Staff-Level Fix
+```java
+@Configuration
+public class AuditConfig {
+    @Bean
+    static AuditBeanPostProcessor auditBpp() {              // STATIC @Bean: created before the config class
+        return new AuditBeanPostProcessor();
+    }
+}
+
+class AuditBeanPostProcessor implements BeanPostProcessor {
+    private final ObjectProvider<TransferService> svc;      // lazy: never forces early init
+    AuditBeanPostProcessor(ObjectProvider<TransferService> svc) { this.svc = svc; }
+}
+```
+Guardrails:
+- A startup test that asserts the beans are proxied:
+```java
+@SpringBootTest
+class ProxyWiringTest {
+    @Autowired TransferService svc;
+    @Test void transactionalIsApplied() { assertThat(AopUtils.isAopProxy(svc)).isTrue(); }
+    @Test void rollsBack() {
+        assertThatThrownBy(() -> svc.transfer(1, 999, TEN)).isInstanceOf(Exception.class);
+        assertThat(balance(1)).isEqualTo(INITIAL);           // proves rollback
+    }
+}
+```
+- A log-alert on `is not eligible for getting processed by all BeanPostProcessors`.
+- For self-invocation: move the transactional method to another bean, or inject a self-proxy, or use AspectJ weaving (`@EnableTransactionManagement(mode = ASPECTJ)`).
+
+## 4. Concepts & Internals
+**IoC (Inversion of Control):** objects do not create their collaborators. The container creates objects, wires them (**DI**) and manages their lifecycle. You declare *what* you need and the container decides *when* and *how*.
+
+**Container types:**
+- `BeanFactory`: the basic container (lazy instantiation, DI).
+- `ApplicationContext`: a `BeanFactory` plus events, `Environment` and profiles, i18n, resource loading, **eager singleton instantiation**, and automatic `BeanPostProcessor` / `BeanFactoryPostProcessor` registration. This is what Boot uses.
+
+**Lifecycle of a singleton bean (`refresh()`):**
+1. Read configuration → `BeanDefinition`s (component scan, `@Bean`, auto-config).
+2. Run `BeanFactoryPostProcessor`s (modify definitions; for example resolving `${}` placeholders).
+3. Register `BeanPostProcessor`s.
+4. For each singleton: **instantiate** (constructor) → **populate** (DI) → `Aware` callbacks → `BPP.postProcessBeforeInitialization` (`@PostConstruct`) → `afterPropertiesSet`/`init-method` → `BPP.postProcessAfterInitialization` (**AOP proxy created here**) → ready.
+5. On close: `@PreDestroy` / `DisposableBean`.
+
+Example: `TransferService` is created as a raw object, then the auto-proxy creator wraps it in a CGLIB proxy whose `transfer()` opens a transaction, calls the real method, and commits or rolls back. The container hands out the proxy, never the raw object, unless the bean was created too early.
+
+**Circular references:** three-level singleton cache (`singletonObjects`, `earlySingletonObjects`, `singletonFactories`) allows setter/field cycles, but not constructor cycles (disabled by default in Boot 2.6+).
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** IoC adds indirection (stack traces go through proxies), startup cost (reflection, classpath scanning), and failures show up at runtime in the container. You gain loose coupling and testability.
+
+**Q: `BeanFactory` vs `ApplicationContext`; singletons are eager. When is that a problem, and how do you control it?**
+Eager singleton creation surfaces wiring errors at startup, which is what you want in production. The cost is startup time. Control it:
+```yaml
+spring.main.lazy-initialization: true          # global, hides errors until first use: avoid in prod
+```
+```java
+@Lazy @Service class ReportEngine { ... }       // selectively lazy: heavy, rarely used bean
+```
+Mix: lazy for heavy optional beans, eager for everything on the request path, and readiness probes to avoid first-request latency spikes.
+
+**Q: Why does `@Transactional` not work on a call from inside the same class, and how do you fix it?**
+The proxy wraps the bean from outside. `this.method()` is a direct call on the target, bypassing the proxy and its interceptors.
+```java
+// Fix 1: move to another bean (clean)
+@Service class TransferService {
+    private final LedgerWriter writer;                  // separate bean with @Transactional methods
+    void transfer(...) { writer.debitAndCredit(...); }
+}
+// Fix 2: self-injection with @Lazy (works, but a smell)
+@Autowired @Lazy private TransferService self;
+void outer() { self.inner(); }
+// Fix 3: AspectJ weaving: no proxy, works for self-calls and private methods
+```
+Also remember: `@Transactional` only applies to **public** methods through proxies, and rolls back for unchecked exceptions by default (`rollbackFor = Exception.class` to include checked).
+
+---
+
+# Q30. Microservice Design Patterns
+
+## 1. Production Outage Scenario
+**Black Friday, 12:00.** `search-service` slows down because of a bad index. Within 3 minutes `catalog`, `cart` and `checkout` are also down.
+
+- **Metrics:** `search` p99 goes from 80ms to 30s. Upstream thread pools hit 100%. Retries multiply traffic 3× per hop (3 layers = 27× the load on `search`). Error rate goes to 100% on all services. Kubernetes restarts "unhealthy" pods, making it worse.
+- **Impact:** a total platform outage from one degraded dependency: a **cascading failure with a retry storm**.
+
+## 2. Root Cause & Broken Code
+Synchronous call chains with no timeouts, unbounded retries, and a shared thread pool.
+```java
+// BROKEN
+@Service
+class CatalogService {
+    private final RestTemplate rest = new RestTemplate();           // no timeouts: infinite wait
+
+    Product get(String id) {
+        for (int i = 0; i < 3; i++) {                               // immediate retries, no backoff, no jitter
+            try { return rest.getForObject("http://search/p/" + id, Product.class); }
+            catch (Exception e) { /* retry */ }
+        }
+        throw new IllegalStateException();
+    }
+}
+```
+
+## 3. Staff-Level Fix: Resilience patterns
+```java
+@Service
+class CatalogService {
+    private final RestClient search;                                // connect 200ms, read 800ms timeouts configured
+    private final ProductCache cache;
+
+    @Bulkhead(name = "search", type = Bulkhead.Type.SEMAPHORE)       // isolate: max 25 concurrent calls
+    @CircuitBreaker(name = "search", fallbackMethod = "fallback")    // open on failures/slow calls
+    @Retry(name = "search")                                          // 2 retries, backoff + jitter
+    Product get(String id) { return search.get().uri("/p/{id}", id).retrieve().body(Product.class); }
+
+    Product fallback(String id, Throwable t) {
+        return cache.getStale(id).orElse(Product.unavailable(id));    // graceful degradation
+    }
+}
+```
+```yaml
+resilience4j:
+  circuitbreaker.instances.search:
+    sliding-window-type: COUNT_BASED
+    sliding-window-size: 50
+    failure-rate-threshold: 50
+    slow-call-duration-threshold: 800ms
+    slow-call-rate-threshold: 60
+    wait-duration-in-open-state: 20s
+    permitted-number-of-calls-in-half-open-state: 5
+  retry.instances.search:
+    max-attempts: 2                       # 1 retry only
+    wait-duration: 100ms
+    enable-exponential-backoff: true
+    exponential-backoff-multiplier: 2
+    enable-randomized-wait: true          # jitter
+    retry-exceptions: [java.io.IOException, org.springframework.web.client.ResourceAccessException]
+  bulkhead.instances.search:
+    max-concurrent-calls: 25
+    max-wait-duration: 0ms                # fail fast when full
+```
+Also: deadline propagation (pass a remaining-time header so downstreams stop working on abandoned requests), rate limiting and load shedding at the gateway, and a **separate liveness probe** that does not depend on `search`.
+
+## 4. Concepts & Internals: the pattern catalogue (what to name in an interview)
+| Category | Pattern | One-line use |
+|---|---|---|
+| Decomposition | Domain-driven bounded contexts, **Strangler Fig** | Split by business capability; migrate a monolith incrementally |
+| Data | **Database per service**, **CQRS**, **Event Sourcing** | Own your data; separate read and write models; store events as the source of truth |
+| Consistency | **Saga** (choreography/orchestration), **Transactional Outbox**, **Idempotent Consumer** | Distributed business transactions without 2PC |
+| Communication | Sync REST/gRPC vs async events; **API Gateway**, **BFF** (Backend for Frontend) | Single entry point and client-specific aggregation |
+| Resilience | **Circuit Breaker**, **Bulkhead**, **Retry with backoff + jitter**, **Timeout**, **Rate limiter**, **Fallback** | Stop failures from spreading |
+| Discovery/config | Service discovery (K8s DNS, Eureka), externalized config, **Sidecar**/service mesh | Locate services, mTLS, retries in the mesh |
+| Observability | Distributed tracing, correlation IDs, health checks, log aggregation | Debug across services |
+| Security | Token relay, mTLS, gateway authentication | Identity propagation |
+
+**Circuit breaker states:** CLOSED (calls pass; failures counted) → failure rate above the threshold → OPEN (calls fail immediately for `wait-duration`) → HALF-OPEN (a few trial calls) → success returns to CLOSED, failure returns to OPEN. Example: 50 calls, 30 failures (60%, above 50%) → OPEN for 20s, so `search` gets zero load and can recover.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** a fallback may serve stale or reduced data (a business decision). Bulkheads waste capacity (idle reserved slots). Circuit breakers need tuned thresholds and can flap. Each pattern adds configuration and test burden (you need chaos/failure-injection tests).
+
+**Q: Quantify the retry storm and describe a retry budget.**
+With `n` layers each making `r` attempts, load on the bottom service multiplies by `r^n`: 3 attempts × 3 layers = 27×. Rules: retry at **one layer only** (usually the edge), use a **retry budget** (for example, retries ≤ 10% of the request volume), exponential backoff with full jitter, and never retry non-idempotent calls without an idempotency key. Envoy/Istio can enforce budgets in the mesh.
+```java
+// full-jitter backoff
+long sleep = ThreadLocalRandom.current().nextLong(0, Math.min(CAP_MS, BASE_MS * (1L << attempt)));
+```
+
+**Q: Saga: orchestration vs choreography. Show an orchestrated saga with compensation.**
+Choreography: services react to each other's events. It is simple at first, but the flow is implicit and hard to trace, and cyclic dependencies appear. Orchestration: a coordinator owns the flow explicitly, which is easier to reason about and monitor, but the orchestrator is a central component to build and scale.
+```java
+@Service
+class OrderSaga {
+    @Transactional
+    public void start(Order o) {
+        var s = sagaRepo.save(SagaState.started(o.id()));
+        send(new ReserveInventory(o.id(), o.items()));                         // via outbox → Kafka
+    }
+
+    @KafkaListener(topics = "saga.replies")
+    @Transactional
+    public void on(SagaReply r) {
+        var s = sagaRepo.findByOrderId(r.orderId());
+        if (s.isDone(r.step())) return;                                          // idempotent
+        switch (r.step() + ":" + r.status()) {
+            case "INVENTORY:OK"   -> { s.advance("PAYMENT");  send(new ChargePayment(r.orderId())); }
+            case "PAYMENT:OK"     -> { s.complete();           send(new ConfirmOrder(r.orderId())); }
+            case "PAYMENT:FAILED" -> { s.advance("COMPENSATING"); send(new ReleaseInventory(r.orderId())); }  // compensation
+            case "INVENTORY:FAILED" -> s.fail();
+            default -> throw new IllegalStateException(r.toString());
+        }
+        sagaRepo.save(s);
+    }
+}
+```
+Compensations must be **idempotent and retryable**, and the design must tolerate **semantic locks** and the lack of isolation (other transactions can see intermediate states).
+
+---
+
+# Q32. Authentication vs Authorization
+
+## 1. Production Outage Scenario
+**Fintech app, Monday 09:20.** A security researcher reports: changing `GET /api/accounts/1001/statements` to `/1002/` returns another customer's statement. Within an hour a script has enumerated 40,000 accounts.
+
+- **Metrics:** WAF shows a single token hitting 40k distinct account IDs, with 100% 200 responses. Latency and error rates were normal, so nothing paged.
+- **Impact:** a reportable data breach (this is **BOLA/IDOR**, the #1 OWASP API risk).
+
+## 2. Root Cause & Broken Code
+The API checked **who you are** (authentication: a valid JWT) but never **what you may access** (authorization: does this account belong to you).
+```java
+// BROKEN
+http.authorizeHttpRequests(a -> a.anyRequest().authenticated());     // authn only
+
+@GetMapping("/api/accounts/{id}/statements")
+List<Statement> get(@PathVariable long id) {
+    return statements.findByAccountId(id);                            // trusts the path parameter
+}
+```
+
+## 3. Staff-Level Fix
+Enforce authorization at the **data and method level**, not just by URL.
+```java
+@EnableMethodSecurity
+@Configuration class MethodSec {}
+
+@GetMapping("/api/accounts/{id}/statements")
+@PreAuthorize("@accountAuth.canRead(#id, authentication)")
+List<Statement> get(@PathVariable long id) { return statements.findByAccountId(id); }
+
+@Component("accountAuth")
+class AccountAuth {
+    boolean canRead(long accountId, Authentication auth) {
+        long userId = Long.parseLong(((Jwt) auth.getPrincipal()).getSubject());
+        return accounts.existsByIdAndOwnerId(accountId, userId)
+            || auth.getAuthorities().contains(new SimpleGrantedAuthority("SCOPE_statements:admin"));
+    }
+}
+
+// Better: scope the QUERY itself so a mistake cannot leak
+@Query("select s from Statement s join s.account a where s.account.id = :id and a.ownerId = :userId")
+List<Statement> findOwned(long id, long userId);
+```
+Plus: return **404** (not 403) for resources the caller should not know exist, unguessable IDs (UUIDs) as defense in depth (not a control), rate limits and anomaly alerts on enumeration patterns, and automated tests:
+```java
+@Test @WithMockUser(username = "u-2")
+void cannotReadOthersStatements() throws Exception {
+    mvc.perform(get("/api/accounts/1001/statements")).andExpect(status().isNotFound());
+}
+```
+
+## 4. Concepts & Internals
+| | Authentication (AuthN) | Authorization (AuthZ) |
+|---|---|---|
+| Question | Who are you? | What are you allowed to do? |
+| Input | Credentials, token, certificate, MFA | Identity + roles/scopes/attributes + resource + action |
+| Result | `401 Unauthorized` (unauthenticated) | `403 Forbidden` (authenticated but not allowed) |
+| When | First | After AuthN, on **every** request and resource |
+| Spring | `AuthenticationManager`, `UserDetailsService`, JWT decoder | `AuthorizationManager`, `@PreAuthorize`, `hasRole()` |
+
+**Models:** RBAC (roles: `ADMIN`, `AUDITOR`), ABAC (attributes: department, region, ownership, time), ReBAC (relationships: "owner of the account", as in Google Zanzibar/OpenFGA/SpiceDB), and policy engines (OPA/Cedar). `ROLE_` prefix: `hasRole("ADMIN")` checks `ROLE_ADMIN`, while `hasAuthority("SCOPE_read")` checks the string exactly.
+
+**OAuth2 vs OIDC:** OAuth2 is delegated **authorization** (an access token with scopes). OpenID Connect is the **authentication** layer on top (an ID token with identity claims). A common mistake is using an access token as proof of identity.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** per-request ownership checks add DB lookups (cache them with a short TTL, or embed claims in the token at the price of staleness). Fine-grained policies are harder to reason about and audit than URL rules, so keep them in one place (a policy bean or engine).
+
+**Q: 401 vs 403 vs 404: which and when? What about a JWT whose permissions changed after issue?**
+401 = missing/invalid credentials (clients should re-authenticate; include `WWW-Authenticate`). 403 = authenticated but forbidden. 404 for resources whose existence must not be revealed. JWT staleness: roles in a token are frozen until expiry, so use short TTLs (5–15 min) with refresh tokens, check critical permissions server-side against a cache, and support revocation via a token `jti` deny-list or token introspection (opaque tokens) for sensitive operations.
+```java
+http.oauth2ResourceServer(o -> o.jwt(j -> j.jwtAuthenticationConverter(conv)));   // map claims → authorities
+@Bean OAuth2TokenValidator<Jwt> validator() {
+    return new DelegatingOAuth2TokenValidator<>(JwtValidators.createDefaultWithIssuer(issuer),
+        jwt -> revoked.contains(jwt.getId()) ? OAuth2TokenValidatorResult.failure(new OAuth2Error("revoked"))
+                                              : OAuth2TokenValidatorResult.success());
+}
+```
+
+**Q: Multi-tenant isolation: how do you make tenant leaks structurally impossible?**
+Do not rely on every developer adding `WHERE tenant_id = ?`. Push it down to the DB with **row-level security** and set the tenant per transaction.
+```sql
+ALTER TABLE statement ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON statement
+  USING (tenant_id = current_setting('app.tenant_id')::uuid);
+```
+```java
+@Component
+class TenantConnectionCustomizer {                     // run at the start of each transaction
+    @EventListener
+    void onTxBegin(...) { jdbc.execute("SET LOCAL app.tenant_id = '" + TenantContext.get() + "'"); }  // use parameterized form (set_config) in real code
+}
+// Hibernate alternative: @FilterDef/@Filter + a tenant identifier resolver (CurrentTenantIdentifierResolver)
+```
+Use `SET LOCAL` (transaction-scoped) so a pooled connection never carries a tenant to the next request, and connect with a non-superuser role (superusers bypass RLS).
+
+---
+
+# Q33. Explain Spring Security (the tricky one)
+
+## 1. Production Outage Scenario
+**Pen-test finding, P0.** `/actuator/env` and `/admin/users` are reachable without login in production, and trailing-slash variants bypass the rules.
+
+- **Detection:** an external scanner (not your own monitoring) lists `/actuator/env` (including masked-but-guessable property sources) and `GET /admin/users/` returning 200.
+- **Cause window:** two weeks after the team migrated from Spring Boot 2.x to 3.x.
+
+## 2. Root Cause & Broken Code
+Rules in the filter chain are evaluated **top to bottom, first match wins**, and the matcher semantics changed in Spring Security 6 / Spring MVC 6.
+```java
+// BROKEN
+@Configuration @EnableWebSecurity
+public class SecurityConfig extends WebSecurityConfigurerAdapter {         // removed in Spring Security 6!
+    @Override protected void configure(HttpSecurity http) throws Exception {
+        http.authorizeRequests()
+            .anyRequest().permitAll()                                       // catch-all FIRST: nothing below ever matches
+            .antMatchers("/admin/**").hasRole("ADMIN")
+            .and().csrf().disable();
+    }
+}
+```
+During the quick migration someone replaced it with `.requestMatchers("/admin").hasRole("ADMIN")`: in Spring 6 **trailing slash matching is off by default** and `"/admin"` does not match `/admin/` as a separate path mapping, so a different controller mapping (`/admin/`) was still served unprotected through a more permissive rule.
+
+## 3. Staff-Level Fix
+```java
+@Configuration
+@EnableWebSecurity
+@EnableMethodSecurity
+class SecurityConfig {
+
+    @Bean
+    @Order(1)
+    SecurityFilterChain actuator(HttpSecurity http) throws Exception {
+        http.securityMatcher(EndpointRequest.toAnyEndpoint())
+            .authorizeHttpRequests(a -> a
+                .requestMatchers(EndpointRequest.to("health", "info")).permitAll()
+                .anyRequest().hasRole("OPS"))
+            .httpBasic(Customizer.withDefaults());
+        return http.build();
+    }
+
+    @Bean
+    @Order(2)
+    SecurityFilterChain api(HttpSecurity http, JwtAuthenticationConverter conv) throws Exception {
+        http.securityMatcher("/api/**", "/admin/**")
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .csrf(c -> c.disable())                                          // OK ONLY because it is stateless + bearer tokens
+            .authorizeHttpRequests(a -> a
+                .requestMatchers("/admin/**").hasRole("ADMIN")               // specific → general
+                .requestMatchers(HttpMethod.GET, "/api/public/**").permitAll()
+                .anyRequest().authenticated())                               // default deny
+            .oauth2ResourceServer(o -> o.jwt(j -> j.jwtAuthenticationConverter(conv)))
+            .headers(h -> h.contentSecurityPolicy(c -> c.policyDirectives("default-src 'none'")))
+            .exceptionHandling(e -> e.authenticationEntryPoint(new BearerTokenAuthenticationEntryPoint())
+                                     .accessDeniedHandler(new BearerTokenAccessDeniedHandler()));
+        return http.build();
+    }
+
+    @Bean JwtDecoder jwtDecoder(@Value("${spring.security.oauth2.resourceserver.jwt.jwk-set-uri}") String uri) {
+        return NimbusJwtDecoder.withJwkSetUri(uri).build();                  // keys fetched/cached from the IdP (supports rotation)
+    }
+    @Bean PasswordEncoder encoder() { return PasswordEncoderFactories.createDelegatingPasswordEncoder(); } // bcrypt/argon2 etc.
+}
+```
+```yaml
+spring.security.oauth2.resourceserver.jwt:
+  issuer-uri: https://login.example.com/realms/prod
+  jwk-set-uri: https://login.example.com/realms/prod/protocol/openid-connect/certs
+management.endpoints.web.exposure.include: health,info,prometheus
+```
+Tests that fail the build when the posture regresses:
+```java
+@Test void adminRequiresAuth()  { mvc.perform(get("/admin/users")).andExpect(status().isUnauthorized()); }
+@Test void trailingSlashBlocked() { mvc.perform(get("/admin/users/")).andExpect(status().isUnauthorized()); }
+@Test @WithMockUser(roles = "USER") void userCannotAdmin() { mvc.perform(get("/admin/users")).andExpect(status().isForbidden()); }
+```
+**Note on the file's snippet:** `WebSecurityConfigurerAdapter` with `configure(AuthenticationManagerBuilder)` and `configure(HttpSecurity)` is the **old** style. It was deprecated in Spring Security 5.7 and **removed in 6.0** (Boot 3). The modern style is a `SecurityFilterChain` `@Bean` plus a `UserDetailsService` / `AuthenticationManager` bean, as above. Say this in the interview, since it shows you know the current API.
+
+## 4. Concepts & Internals
+**How a request flows:**
+```
+Servlet container → DelegatingFilterProxy (bean "springSecurityFilterChain")
+  → FilterChainProxy → picks the first SecurityFilterChain whose securityMatcher matches
+     → SecurityContextHolderFilter       (load the SecurityContext, e.g. from the session)
+     → HeaderWriterFilter, CorsFilter, CsrfFilter, LogoutFilter
+     → BearerTokenAuthenticationFilter / UsernamePasswordAuthenticationFilter   (AUTHENTICATION)
+     → ExceptionTranslationFilter        (AuthenticationException → 401 / entry point; AccessDeniedException → 403)
+     → AuthorizationFilter               (AUTHORIZATION: AuthorizationManager decides)
+  → DispatcherServlet → controller (method security @PreAuthorize applies here via AOP)
+```
+**Authentication:** a filter extracts credentials and creates an unauthenticated `Authentication` → `AuthenticationManager` (usually `ProviderManager`) → a matching `AuthenticationProvider` (`DaoAuthenticationProvider` uses `UserDetailsService` + `PasswordEncoder`; `JwtAuthenticationProvider` validates the JWT) → returns an authenticated `Authentication` with authorities → stored in `SecurityContextHolder` (a `ThreadLocal`; use `MODE_INHERITABLETHREADLOCAL` or context propagation for async).
+
+**Authorization:** `AuthorizationManager<RequestAuthorizationContext>` for URLs, plus method security interceptors for `@PreAuthorize`/`@PostAuthorize`. Everything is a filter, so **order matters**.
+
+**Common vulnerabilities it addresses:** session fixation (new session ID on login), CSRF (synchronizer token for browser sessions), clickjacking (X-Frame-Options/CSP), password storage (adaptive hashing with salt), and CORS (explicit origins, not `*` with credentials).
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** a stateless JWT design gives horizontal scalability but loses instant revocation; session-based security gives revocation but needs shared session storage (Redis). The long filter chain adds small per-request latency. Multiple chains need clear `@Order` and matchers, or requests fall into the wrong chain.
+
+**Q: How is a JWT validated statelessly, and how do you survive signing-key rotation?**
+The resource server verifies: signature (against the IdP's public key, selected by the `kid` header), `iss`, `aud`, `exp`/`nbf` (with small clock skew), and any custom claims. Keys are fetched from the **JWKS endpoint** and cached. On rotation the IdP publishes the new key alongside the old one for an overlap period; a token with an unknown `kid` triggers a JWKS refresh.
+```java
+@Bean JwtDecoder decoder() {
+    var d = NimbusJwtDecoder.withJwkSetUri(jwks)
+            .cache(cacheManager.getCache("jwks"))                         // bounded cache; refresh on unknown kid
+            .build();
+    var validator = new DelegatingOAuth2TokenValidator<>(
+        JwtValidators.createDefaultWithIssuer(issuer),
+        new JwtClaimValidator<List<String>>("aud", aud -> aud != null && aud.contains("orders-api")));
+    d.setJwtValidator(validator);
+    return d;
+}
+```
+Never accept `alg: none` or let the token choose HS256 vs RS256 against an RSA public key (algorithm confusion), so pin the algorithm (`jwsAlgorithm(SignatureAlgorithm.RS256)`).
+
+**Q: When is it safe to disable CSRF?**
+CSRF exploits **ambient credentials** (cookies sent automatically by the browser). If authentication uses an `Authorization: Bearer` header set by JavaScript, and no cookie-based auth exists, there is nothing for an attacker's page to ride on, so disabling CSRF is safe. If you use cookie sessions (or store the JWT in a cookie), keep CSRF on.
+```java
+// Browser app with cookie session + SPA: keep CSRF with a cookie-readable token
+http.csrf(c -> c.csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
+                .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler()));
+```
+Additionally set `SameSite=Lax/Strict` and `Secure`/`HttpOnly` on cookies.
+
+---
+
+# Q34. Explain Cache
+
+## 1. Production Outage Scenario
+**Product-detail page, 10:00.** A hot-product cache entry (TTL exactly 10 min, populated by a deploy at 09:50) expires at 10:00:00 for **all pods at the same time**.
+
+- **Metrics:** cache hit ratio 99% → 12%, DB CPU 20% → 100%, connection pool pending 300+, p99 from 40ms to 12s. Cache misses call the same slow query 5,000 times per second (a **cache stampede / thundering herd**).
+- **Aggravation:** the DB slows, so reloads take longer, so more concurrent reloaders pile up, and the system does not recover until traffic is shed.
+
+## 2. Root Cause & Broken Code
+Identical TTLs plus no request coalescing: every request that sees a miss recomputes the value.
+```java
+// BROKEN
+@Cacheable("product")                         // default: no sync, same TTL for everything
+public Product get(long id) { return repo.findWithAllJoins(id); }   // 400ms query
+```
+```yaml
+spring.cache.redis.time-to-live: 600000        # same 10 minutes for every key
+```
+
+## 3. Staff-Level Fix
+```java
+@Configuration @EnableCaching
+class CacheConfig {
+    @Bean CacheManager cacheManager(RedisConnectionFactory cf) {
+        var base = RedisCacheConfiguration.defaultCacheConfig()
+            .serializeValuesWith(SerializationPair.fromSerializer(new GenericJackson2JsonRedisSerializer()))
+            .disableCachingNullValues()
+            .prefixCacheNameWith("shop:v3:");                          // versioned: bump on incompatible changes
+        return RedisCacheManager.builder(cf)
+            .cacheDefaults(base.entryTtl(Duration.ofMinutes(10)))
+            .withCacheConfiguration("product", base.entryTtl(Duration.ofMinutes(10)))
+            .build();
+    }
+}
+
+@Service
+class ProductService {
+    private final Cache<Long, Product> l1 = Caffeine.newBuilder()
+        .maximumSize(50_000)
+        .expireAfterWrite(Duration.ofSeconds(30))                      // short L1 limits inconsistency
+        .refreshAfterWrite(Duration.ofSeconds(20))                     // async refresh BEFORE expiry: stale-while-revalidate
+        .build();
+
+    @Cacheable(cacheNames = "product", key = "#id", sync = true)       // single-flight: one loader per key per JVM
+    public Product get(long id) { return repo.findWithAllJoins(id); }
+}
+```
+Add a **TTL jitter** so keys written together do not expire together, and a **cross-pod single-flight** lock for very hot keys:
+```java
+Duration ttl = Duration.ofMinutes(10).plusSeconds(ThreadLocalRandom.current().nextInt(0, 120));
+
+Product loadWithLock(long id) {
+    String key = "product:" + id, lock = "lock:" + key;
+    Product p = redis.opsForValue().get(key);
+    if (p != null) return p;
+    Boolean got = redis.opsForValue().setIfAbsent(lock, "1", Duration.ofSeconds(5));   // SET NX PX
+    if (Boolean.TRUE.equals(got)) {
+        try { p = repo.findWithAllJoins(id); redis.opsForValue().set(key, p, ttl); return p; }
+        finally { redis.delete(lock); }
+    }
+    return waitForOrServeStale(key);                                  // short poll or stale copy, never hammer the DB
+}
+```
+Also: **negative caching** (cache "not found" for 30–60 seconds to stop penetration by non-existent keys), a Bloom filter for known keys, a circuit breaker/fallback on Redis failure, **cache warm-up** on deploy, and metrics: hit ratio, load time, eviction count, stampede detector (concurrent loaders per key).
+
+## 4. Concepts & Internals
+**Patterns:**
+- **Cache-aside (lazy loading):** the app reads the cache, on a miss reads the DB and fills the cache. Most common; Spring's `@Cacheable` does this.
+- **Read-through / write-through:** the cache layer loads and writes the store itself (consistent, but needs cache-provider support).
+- **Write-behind:** write to the cache and flush to the DB asynchronously (fast, but risks loss).
+- **Refresh-ahead:** refresh before expiry.
+
+**Eviction:** LRU, LFU, **TinyLFU** (Caffeine's Window-TinyLFU gives a near-optimal hit ratio), TTL, size bounds.
+
+**Spring abstraction:** `@EnableCaching` → proxy-based interceptor (`CacheInterceptor`) around beans (same **self-invocation limitation** as `@Transactional`; see Q28). Annotations: `@Cacheable`, `@CachePut`, `@CacheEvict`, `@Caching`. `sync=true` serializes loaders per key **within one JVM** (it is not a distributed lock).
+
+**Problems to name:** stampede (above), penetration (misses for non-existent keys), avalanche (many keys expiring together, or a cache node failing), stale reads, hot keys.
+
+Example: product 42 has a 600s TTL, with ±120s jitter, so pods 1–10 all request at 10:00 and one loads it while the others wait or serve the stale value.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** staleness (the value may be up to TTL old), extra infrastructure (Redis) and a failure mode (a cold cache can overload the DB, so capacity-plan the DB for cache-miss load or protect it with limits), memory cost, and serialization versioning issues on deploys.
+
+**Q: With an in-JVM L1 (Caffeine) and a shared L2 (Redis), how do you invalidate L1 across pods?**
+Use Redis pub/sub (or Kafka) to broadcast invalidation events, and keep the L1 TTL short as a safety net, because pub/sub is at-most-once.
+```java
+@CacheEvict(cacheNames = "product", key = "#p.id")
+public void update(Product p) {
+    repo.save(p);
+    redis.convertAndSend("cache-invalidate", "product:" + p.id());      // notify other pods
+}
+
+@Component
+class L1Invalidator implements MessageListener {
+    public void onMessage(Message m, byte[] pattern) {
+        String key = new String(m.getBody(), UTF_8);                     // "product:42"
+        l1.invalidate(Long.valueOf(key.substring("product:".length())));
+    }
+}
+// register with RedisMessageListenerContainer for channel "cache-invalidate"
+```
+If a pod misses the message (a network blip), its L1 serves stale data for at most the L1 TTL (30s here), which is the accepted bound.
+
+**Q: Cache-aside race: can the cache hold a stale value forever, and how do you prevent it?**
+Yes, a classic race: thread A reads a miss, loads value v1 from the DB; thread B updates the DB to v2 and evicts the cache; thread A then writes v1 into the cache. v1 stays until TTL. Mitigations: **TTL always** (bounds the damage), **delete (evict) on write instead of update** (an update-race is worse), **versioned values with a compare-and-set** (only write if the version is newer), and **delayed double-delete** for tight consistency.
+```lua
+-- Redis Lua: set only if the new version is greater (atomic)
+local cur = redis.call('HGET', KEYS[1], 'v')
+if (not cur) or tonumber(ARGV[1]) > tonumber(cur) then
+  redis.call('HSET', KEYS[1], 'v', ARGV[1], 'data', ARGV[2]); redis.call('PEXPIRE', KEYS[1], ARGV[3]); return 1
+end
+return 0
+```
+```java
+// delayed double-delete (best-effort, covers the loader-in-flight window)
+repo.save(p); cache.evict(id);
+scheduler.schedule(() -> cache.evict(id), 500, TimeUnit.MILLISECONDS);
+```
+For data where staleness is unacceptable (balances), do not cache, or read from the primary with the DB's own consistency.
+
+---
+
+**Batch 5 done (spring Q28, Q30, Q32, Q33, Q34).** Say "continue" for Batch 6, the next group in `spring`: OAuth2 and where you implemented it, REST verbs/status codes and PUT vs POST, the GET API flow plus `@Controller` vs `@RestController` and `ResponseEntity`, and `RestTemplate` interceptors.
+
+
+---
+
+# BATCH 6 — spring: OAuth2, REST verbs, Controller annotations, RestTemplate interceptors, REST API end-to-end
+Covers: (A) What is OAuth2 and where have you implemented it, (B) HTTP methods, status codes, PUT vs POST (Q17), (C) How APIs reach the controller, `@Controller` vs `@RestController`, `@Controller` on a service class, `ResponseEntity`, (D) Interceptors with `RestTemplate`, (E) Build a REST API from controller to DB with exception handling, return a result set, and return XML instead of JSON.
+Follow-up answers are included inside each question (section 5).
+
+---
+
+# QA. What is OAuth2 and Where Have You Implemented It?
+
+## 1. Production Outage Scenario
+**Internal platform, 15:10.** A pen-tester shows that a token issued for the low-privilege `reporting` API works against the `payments` API and can trigger refunds.
+
+- **Metrics:** none fired. The audit log shows refunds initiated by `client_id=reporting-dashboard`, a client that has no business calling `payments`.
+- **Impact:** privilege escalation across services (the "confused deputy" or token substitution problem).
+
+## 2. Root Cause & Broken Code
+`payments` validated the signature and expiry of the JWT but not the **audience (`aud`)** or the **scope**. Any token from the same Authorization Server was accepted.
+```yaml
+# BROKEN
+spring.security.oauth2.resourceserver.jwt.issuer-uri: https://login.example.com/realms/prod
+```
+```java
+http.oauth2ResourceServer(o -> o.jwt(Customizer.withDefaults()))
+    .authorizeHttpRequests(a -> a.anyRequest().authenticated());   // any valid token from the issuer is enough
+```
+
+## 3. Staff-Level Fix
+```java
+@Bean
+JwtDecoder jwtDecoder(OAuth2ResourceServerProperties p) {
+    var decoder = NimbusJwtDecoder.withIssuerLocation(p.getJwt().getIssuerUri()).build();
+    OAuth2TokenValidator<Jwt> audience = new JwtClaimValidator<List<String>>(
+        JwtClaimNames.AUD, aud -> aud != null && aud.contains("payments-api"));
+    decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
+        JwtValidators.createDefaultWithIssuer(p.getJwt().getIssuerUri()), audience));
+    return decoder;
+}
+
+http.authorizeHttpRequests(a -> a
+        .requestMatchers(HttpMethod.POST, "/refunds/**").hasAuthority("SCOPE_payments.refund")
+        .requestMatchers(HttpMethod.GET,  "/payments/**").hasAuthority("SCOPE_payments.read")
+        .anyRequest().denyAll())
+    .oauth2ResourceServer(o -> o.jwt(Customizer.withDefaults()));
+```
+Service-to-service calls use the **client credentials** grant with narrowly scoped, short-lived tokens:
+```java
+@Bean
+OAuth2AuthorizedClientManager manager(ClientRegistrationRepository regs, OAuth2AuthorizedClientService svc) {
+    var provider = OAuth2AuthorizedClientProviderBuilder.builder().clientCredentials().build();
+    var m = new AuthorizedClientServiceOAuth2AuthorizedClientManager(regs, svc);
+    m.setAuthorizedClientProvider(provider);          // caches the token until shortly before expiry
+    return m;
+}
+@Bean RestClient payments(RestClient.Builder b, OAuth2AuthorizedClientManager m) {
+    return b.baseUrl("https://payments.internal")
+            .requestInterceptor((req, body, ex) -> {
+                var c = m.authorize(OAuth2AuthorizeRequest.withClientRegistrationId("payments").principal("reporting-svc").build());
+                req.getHeaders().setBearerAuth(c.getAccessToken().getTokenValue());
+                return ex.execute(req, body);
+            }).build();
+}
+```
+```yaml
+spring.security.oauth2.client:
+  registration.payments: { provider: kc, client-id: reporting-svc, client-secret: ${CLIENT_SECRET},
+                           authorization-grant-type: client_credentials, scope: payments.read }
+  provider.kc.token-uri: https://login.example.com/realms/prod/protocol/openid-connect/token
+```
+**How to answer "where have you implemented it":** name the concrete pieces: the Authorization Server (Keycloak, Okta, Auth0, Cognito), which flow for which client type (Authorization Code + PKCE for the SPA/mobile app, client credentials for service-to-service), where validation happens (API Gateway for coarse checks plus each resource server for audience, scope and ownership), token lifetimes, and how you handled rotation, revocation and logout.
+
+## 4. Concepts & Internals
+**OAuth 2.0** is a framework for **delegated authorization**: a client gets limited access to a resource on behalf of a resource owner without receiving their password.
+
+**Roles:** Resource Owner (user), Client (app), Authorization Server (issues tokens), Resource Server (the API).
+
+**Flows:**
+| Flow | Use | Notes |
+|---|---|---|
+| Authorization Code + **PKCE** | Web, SPA, mobile (user present) | The standard. PKCE is mandatory for public clients and recommended for all |
+| Client Credentials | Machine to machine | No user. Token represents the client |
+| Refresh Token | Renew access without re-login | Rotate, bind to the client, store securely |
+| Device Code | TVs, CLIs | User approves on another device |
+| ~~Implicit~~, ~~Password~~ | **Deprecated** (OAuth 2.1) | Tokens exposed in URLs / app sees the password |
+
+**OIDC** adds the ID token (authentication) on top. **Access token formats:** JWT (self-contained, validated locally with the JWKS) or opaque (validated by introspection (RFC 7662): revocable, but one call per validation, so cache briefly).
+
+Example, Authorization Code + PKCE:
+1. App creates `code_verifier` (random) and `code_challenge = BASE64URL(SHA256(verifier))`.
+2. Browser → AS `/authorize?...&code_challenge=...` → user logs in, consents.
+3. AS redirects back with `?code=abc`.
+4. App → AS `/token` with `code` + `code_verifier` → AS recomputes the hash, matches, and returns the access, refresh and ID tokens.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** a central AS is a critical dependency (availability, scaling, JWKS caching). JWTs cannot be revoked instantly (short TTLs trade load on the AS for safety). The flows and options are complex, so misconfiguration is the main risk.
+
+**Q: How exactly does PKCE stop an authorization-code interception attack?**
+On a mobile device, a malicious app can register the same custom URL scheme and steal the redirect with the `code`. Without PKCE, a stolen code could be exchanged for tokens. With PKCE the attacker has the code but not the **`code_verifier`**, which never left the legitimate app (only its hash did), so the token endpoint rejects the exchange.
+```java
+byte[] rnd = new byte[32]; new SecureRandom().nextBytes(rnd);
+String verifier  = Base64.getUrlEncoder().withoutPadding().encodeToString(rnd);
+String challenge = Base64.getUrlEncoder().withoutPadding()
+        .encodeToString(MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(US_ASCII)));
+// /authorize?...&code_challenge=<challenge>&code_challenge_method=S256
+// /token ... &code_verifier=<verifier>
+```
+Always use `S256` (not `plain`) and also validate `state` (CSRF) and `nonce` (replay of ID tokens).
+
+**Q: Explain refresh-token rotation and reuse detection.**
+Each refresh request returns a **new** refresh token and invalidates the old one. If an **old** token is presented again, either the client or an attacker has a stolen copy, and the AS can't tell which, so it revokes the whole token family and forces a new login.
+```java
+@Transactional
+TokenPair refresh(String presented) {
+    var rt = repo.findByHash(sha256(presented)).orElseThrow(InvalidGrant::new);
+    if (rt.isUsed()) {                                  // reuse detected
+        repo.revokeFamily(rt.familyId());
+        throw new InvalidGrant("reuse");
+    }
+    rt.markUsed();
+    var next = RefreshToken.issue(rt.familyId(), rt.userId(), Duration.ofDays(7));
+    return new TokenPair(jwt.issue(rt.userId(), Duration.ofMinutes(10)), next.rawValue());
+}
+```
+Store only **hashes** of refresh tokens, bind them to the client, and use an absolute maximum lifetime on top of the sliding one. Note that concurrent refreshes from two tabs can look like reuse, so allow a small grace window for the previous token.
+
+---
+
+# QB. HTTP Methods, Status Codes, PUT vs POST (Q17)
+
+## 1. Production Outage Scenario
+**Mobile payments app, 18:40.** A cellular network degrades. The app's HTTP client times out after 10s and **automatically retries** `POST /payments`.
+
+- **Metrics:** payment-service p99 rises to 12s, so almost every request times out client-side while still completing server-side. Duplicate-charge complaints: 3,100 customers charged twice in 40 minutes. A second bug: a `GET /cart/clear` link was prefetched by a browser extension and emptied carts.
+- **Impact:** refunds, chargebacks, and trust damage.
+
+## 2. Root Cause & Broken Code
+- `POST` is **not idempotent**, and the client retried it with no way for the server to detect the duplicate.
+- A **state-changing `GET`** violates safety: caches, prefetchers and crawlers assume GET has no side effects.
+```java
+// BROKEN
+@GetMapping("/cart/clear")                   // side effect on GET
+void clear() { cart.clear(); }
+
+@PostMapping("/payments")
+Payment pay(@RequestBody PaymentRequest r) { return svc.charge(r); }   // no deduplication, returns 200 always
+```
+
+## 3. Staff-Level Fix
+```java
+@PostMapping("/payments")
+ResponseEntity<Payment> pay(@RequestHeader("Idempotency-Key") String key, @Valid @RequestBody PaymentRequest r) {
+    var result = idem.execute(key, r, () -> svc.charge(r));          // see below
+    return ResponseEntity.status(result.replayed() ? 200 : 201)
+            .location(URI.create("/payments/" + result.value().id()))
+            .header("Idempotent-Replayed", String.valueOf(result.replayed()))
+            .body(result.value());
+}
+
+@DeleteMapping("/cart")                                              // state change → proper verb
+ResponseEntity<Void> clear() { cart.clear(); return ResponseEntity.noContent().build(); }
+```
+```java
+@Service
+class IdempotencyService {
+    @Transactional
+    <T> Result<T> execute(String key, Object request, Supplier<T> action) {
+        String hash = sha256(json(request));
+        int inserted = jdbc.update("""
+            INSERT INTO idempotency(key, request_hash, status) VALUES (?,?,'IN_PROGRESS')
+            ON CONFLICT (key) DO NOTHING""", key, hash);
+        if (inserted == 0) {                                        // seen before
+            var row = jdbc.queryForMap("SELECT request_hash, status, response FROM idempotency WHERE key=?", key);
+            if (!hash.equals(row.get("request_hash"))) throw new ConflictException("key reused with a different payload");   // 422
+            if ("IN_PROGRESS".equals(row.get("status"))) throw new ConcurrentRequestException();                              // 409 + Retry-After
+            return Result.replayed(fromJson(row.get("response")));
+        }
+        T out = action.get();
+        jdbc.update("UPDATE idempotency SET status='DONE', response=?::jsonb WHERE key=?", toJson(out), key);
+        return Result.fresh(out);
+    }
+}
+```
+Keys expire after 24–48h (cleanup job). The key lookup and the business write share **one transaction**, so a crash cannot leave "charged but not recorded".
+
+## 4. Concepts & Internals
+| Method | Purpose | Safe | Idempotent | Typical success |
+|---|---|---|---|---|
+| GET | Read | Yes | Yes | 200 (or 304 with ETag) |
+| HEAD / OPTIONS | Metadata / CORS preflight | Yes | Yes | 200 / 204 |
+| POST | Create / non-idempotent action | No | **No** | 201 + `Location`, or 202 for async |
+| PUT | Replace the **whole** resource at a known URI (or create it there) | No | **Yes** | 200 / 204 (201 if created) |
+| PATCH | Partial update | No | Not guaranteed | 200 / 204 |
+| DELETE | Remove | No | Yes | 204 (a second call: 204 or 404, same final state) |
+
+**PUT vs POST:** `PUT /users/42` with the full body sets the resource to exactly that state, so calling it 5 times gives the same result. `POST /users` lets the server choose the ID and creates a new user each time. Example: POST ×2 → 2 users; PUT ×2 → 1 user.
+
+**Status codes to know:** 200 OK, 201 Created, 202 Accepted, 204 No Content, 301/302/307/308 redirects, 304 Not Modified, 400 Bad Request (malformed), 401 Unauthenticated, 403 Forbidden, 404 Not Found, 405 Method Not Allowed, 406 Not Acceptable (Accept header), 409 Conflict (state conflict, duplicate), 412 Precondition Failed (ETag mismatch), 415 Unsupported Media Type, 422 Unprocessable Entity (validation), 429 Too Many Requests (+`Retry-After`), 500, 502, 503 (+`Retry-After`), 504.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** idempotency storage (extra table writes and cleanup), a stricter client contract, and reasoning about in-progress duplicates. Resource-oriented REST is a modeling discipline: action-like operations (`/payments/{id}/capture`) need a conscious design.
+
+**Q: Is PATCH idempotent? JSON Patch vs JSON Merge Patch?**
+It depends on the patch document. Merge Patch (`application/merge-patch+json`) sets fields to values, so it is idempotent. JSON Patch (`application/json-patch+json`) is a list of operations; `replace`/`remove` are idempotent but `add` to an array or `test`-dependent sequences may not be, and an increment-style change never is.
+```java
+@PatchMapping(path = "/users/{id}", consumes = "application/merge-patch+json")
+User patch(@PathVariable long id, @RequestBody JsonMergePatch patch) throws Exception {
+    User u = repo.findById(id).orElseThrow(NotFound::new);
+    JsonNode merged = patch.apply(mapper.valueToTree(u));       // jakarta.json (JSON-P)
+    User updated = mapper.treeToValue(merged, User.class);
+    validator.validate(updated);                                // validate the RESULT
+    return repo.save(updated);
+}
+```
+
+**Q: How do you prevent lost updates with PUT? (ETag + `If-Match`)**
+Two clients read version 5, both PUT. Without protection the last write wins silently. Return an **ETag** on GET, require `If-Match` on PUT, and answer **412** on mismatch (**428** when the header is missing).
+```java
+@GetMapping("/orders/{id}")
+ResponseEntity<Order> get(@PathVariable long id) {
+    Order o = svc.get(id);
+    return ResponseEntity.ok().eTag("\"" + o.version() + "\"").body(o);
+}
+@PutMapping("/orders/{id}")
+ResponseEntity<Order> put(@PathVariable long id, @RequestHeader(value = "If-Match", required = false) String ifMatch,
+                          @Valid @RequestBody OrderDto dto) {
+    if (ifMatch == null) return ResponseEntity.status(428).build();
+    try { return ResponseEntity.ok().eTag(q(svc.replace(id, dto, parse(ifMatch)).version())).body(...); }
+    catch (OptimisticLockingFailureException e) { return ResponseEntity.status(412).build(); }
+}
+// Entity: @Version long version;  → UPDATE ... WHERE id=? AND version=?
+```
+
+---
+
+# QC. How Requests Reach a Controller; `@Controller` vs `@RestController`; `@Controller` on a Service Class; `ResponseEntity`
+
+## 1. Production Outage Scenario
+**Back-office tooling, Wednesday 11:30.** A security scan finds an unauthenticated internal operation exposed on the public domain: `POST /recalculateBalances`. No one ever wrote a controller for it.
+
+- **Another symptom:** after a refactor, `GET /orders/42` returns an HTML error page `Whitelabel Error Page ... Circular view path [orders]` for mobile clients expecting JSON, and clients crash on parse.
+- **Impact:** an unprotected, expensive admin operation (CPU spike and DB locks if someone calls it), plus a broken mobile client.
+
+## 2. Root Cause & Broken Code
+- `@Controller`, `@Service`, `@Repository` are all **stereotypes of `@Component`**. Functionally, a `@Controller` on a service class still registers a bean, **but** any `@RequestMapping` method in it is **also registered by `RequestMappingHandlerMapping` as an HTTP endpoint**. A developer used `@Controller` on a service "to see it in the IDE" and left a mapping on a method.
+- A `@Controller` method returning a POJO is interpreted as a **view name** (`ViewResolver`), not a JSON body, unless `@ResponseBody` is present, which is `@RestController`'s job.
+```java
+// BROKEN
+@Controller                                           // wrong stereotype on a service
+public class BalanceService {
+    @RequestMapping("/recalculateBalances")           // legacy mapping left in: now a public endpoint
+    public void recalc() { ... }
+}
+
+@Controller
+public class OrderApi {
+    @GetMapping("/orders/{id}")
+    public Order get(@PathVariable long id) { return svc.get(id); }   // no @ResponseBody → view resolution → "orders" → error
+}
+```
+
+## 3. Staff-Level Fix
+```java
+@Service                                              // correct semantic stereotype
+public class BalanceService { public void recalc() { ... } }   // no web annotations in the service layer
+
+@RestController                                       // = @Controller + @ResponseBody
+@RequestMapping(path = "/orders", produces = MediaType.APPLICATION_JSON_VALUE)
+class OrderApi {
+    private final OrderService svc;
+    OrderApi(OrderService svc) { this.svc = svc; }
+
+    @GetMapping("/{id}")
+    ResponseEntity<OrderDto> get(@PathVariable long id) {
+        return svc.find(id)
+                  .map(o -> ResponseEntity.ok().eTag("\"" + o.version() + "\"")
+                                          .cacheControl(CacheControl.maxAge(30, TimeUnit.SECONDS)).body(o))
+                  .orElseGet(() -> ResponseEntity.notFound().build());
+    }
+
+    @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
+    ResponseEntity<OrderDto> create(@Valid @RequestBody CreateOrder cmd, UriComponentsBuilder uri) {
+        var created = svc.create(cmd);
+        return ResponseEntity.created(uri.path("/orders/{id}").build(created.id())).body(created);
+    }
+}
+```
+Guardrails: an ArchUnit test that classes in `..service..` are not annotated with `@Controller`/`@RestController` and contain no `@RequestMapping`, and Actuator `/mappings` checked in CI to list the exposed endpoints.
+```java
+@ArchTest static final ArchRule no_web_in_service =
+    noClasses().that().resideInAPackage("..service..").should().beAnnotatedWith(Controller.class)
+    .orShould().beAnnotatedWith(RestController.class);
+```
+
+## 4. Concepts & Internals
+**How a URL reaches the controller (Spring MVC):**
+1. At startup, `RequestMappingHandlerMapping` scans beans that are handlers (`@Controller` or `@RequestMapping` on the type) and builds a registry: `(method, path pattern, consumes, produces, params, headers) → HandlerMethod`. Ambiguous duplicates fail startup with `Ambiguous mapping`.
+2. Request → `DispatcherServlet.doDispatch` → `HandlerMapping.getHandler` returns a `HandlerExecutionChain` (the handler method plus interceptors).
+3. `HandlerInterceptor.preHandle` → `RequestMappingHandlerAdapter` resolves arguments (`@PathVariable`, `@RequestParam`, `@RequestBody` via `HttpMessageConverter`, `@Valid`) → invokes the method.
+4. The return value is handled by a `HandlerMethodReturnValueHandler`: `@ResponseBody`/`ResponseEntity` go through `HttpMessageConverter` (JSON via Jackson, content negotiation by `Accept`); a `String` without `@ResponseBody` is a **view name**.
+5. `postHandle`, then exceptions go to `HandlerExceptionResolver` (`@ExceptionHandler`, `ResponseStatusExceptionResolver`), then `afterCompletion`.
+
+**`@Controller` vs `@RestController`:** `@RestController = @Controller + @ResponseBody` on every method. Use `@Controller` for server-rendered views (Thymeleaf), `@RestController` for APIs.
+
+**`ResponseEntity`:** represents the **whole HTTP response**: status, headers, body. Use it when status or headers vary at runtime (201 + `Location`, 304, ETag, cache-control, 202). With only `@ResponseBody` you get a fixed status (200) unless `@ResponseStatus` is used. Rule: `@ResponseStatus` for static status, `ResponseEntity` for dynamic, and throw exceptions handled by `@ControllerAdvice` for errors.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** `ResponseEntity` is more verbose and returning it everywhere couples controllers to HTTP (fine, that is their job). Exposing entities directly couples the API to the DB model, so use DTOs/records.
+
+**Q: Show the end-to-end pseudo-code for a GET request, including binding, validation and error mapping.**
+```java
+@GetMapping("/{id}")
+ResponseEntity<OrderDto> get(@PathVariable @Positive long id,
+                             @RequestParam(defaultValue = "false") boolean includeItems) {
+    OrderDto dto = svc.find(id, includeItems).orElseThrow(() -> new OrderNotFoundException(id));  // → 404 via advice
+    return ResponseEntity.ok(dto);
+}
+
+@RestControllerAdvice
+class ApiErrors extends ResponseEntityExceptionHandler {
+    @ExceptionHandler(OrderNotFoundException.class)
+    ProblemDetail notFound(OrderNotFoundException e) {
+        var p = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
+        p.setTitle("Order not found"); p.setProperty("orderId", e.id()); return p;
+    }
+}
+```
+Flow: `GET /orders/42?includeItems=true` → `DispatcherServlet` → handler lookup (`GET /orders/{id}`) → interceptor → bind `42` → `long` (a type mismatch yields `MethodArgumentTypeMismatchException` → 400) → controller → service → repository → DTO → `MappingJackson2HttpMessageConverter` → `200 application/json`.
+
+**Q: What if two methods map to the same URL, or a path matches both `/orders/{id}` and `/orders/search`?**
+Identical mappings fail at startup (`Ambiguous mapping`). When patterns overlap, the **most specific wins**: a literal path (`/orders/search`) beats a variable (`/orders/{id}`), and fewer wildcards beat more. `produces`/`consumes`/`params` narrow further, and you can inspect the result at `/actuator/mappings`. To avoid surprises, do not use catch-all patterns (`/**`) in a controller that shares a prefix with other endpoints.
+
+---
+
+# QD. Interceptors with `RestTemplate` (and `RestClient`)
+
+## 1. Production Outage Scenario
+**Order-enrichment service, 13:20.** After a "better logging" release, 100% of calls to `pricing-api` fail with `NullPointerException` while `pricing-api` itself is healthy.
+
+- **Metrics:** outbound 2xx rate at the pricing side is 100%, caller-side success 0%. Connections in `CLOSE_WAIT` grow, and pool leased connections hit the max (200) in minutes, so *other* calls to *other* hosts queue behind them.
+- **Secondary:** every request to the partner carries no `Authorization` header after a token refresh bug.
+
+## 2. Root Cause & Broken Code
+The logging interceptor **read the response body stream**. A `ClientHttpResponse` body can be read only once, so the real caller gets an empty body → `null` → NPE. Also, responses were not closed on an exception path, which leaked pool connections.
+```java
+// BROKEN
+public class LoggingInterceptor implements ClientHttpRequestInterceptor {
+    public ClientHttpResponse intercept(HttpRequest req, byte[] body, ClientHttpRequestExecution ex) throws IOException {
+        ClientHttpResponse res = ex.execute(req, body);
+        log.info("resp={}", new String(res.getBody().readAllBytes()));      // consumes the stream
+        return res;                                                           // caller now sees an empty body
+    }
+}
+RestTemplate rt = new RestTemplate();           // SimpleClientHttpRequestFactory: no timeouts, no pooling
+rt.getInterceptors().add(new LoggingInterceptor());
+```
+
+## 3. Staff-Level Fix
+```java
+@Configuration
+class HttpClientConfig {
+
+    @Bean
+    RestTemplate pricingRestTemplate(RestTemplateBuilder b, MeterRegistry meters, TokenProvider tokens) {
+        var cm = PoolingHttpClientConnectionManagerBuilder.create()
+            .setMaxConnTotal(200).setMaxConnPerRoute(50)
+            .setDefaultSocketConfig(SocketConfig.custom().setSoTimeout(Timeout.ofSeconds(2)).build())
+            .setDefaultConnectionConfig(ConnectionConfig.custom()
+                .setConnectTimeout(Timeout.ofMillis(300))
+                .setTimeToLive(TimeValue.ofMinutes(5)).build())      // avoid stale connections behind NAT/LB
+            .build();
+        var client = HttpClients.custom().setConnectionManager(cm)
+            .evictExpiredConnections().evictIdleConnections(TimeValue.ofSeconds(30)).build();
+        var factory = new HttpComponentsClientHttpRequestFactory(client);
+
+        return b.requestFactory(() -> new BufferingClientHttpRequestFactory(factory))   // lets the body be read more than once
+                .additionalInterceptors(new CorrelationIdInterceptor(),
+                                        new BearerTokenInterceptor(tokens),
+                                        new LoggingInterceptor(),                        // order matters: runs in list order
+                                        new MetricsInterceptor(meters))
+                .setConnectTimeout(Duration.ofMillis(300)).setReadTimeout(Duration.ofSeconds(2))
+                .build();
+    }
+}
+
+class BearerTokenInterceptor implements ClientHttpRequestInterceptor {
+    private final TokenProvider tokens;
+    public ClientHttpResponse intercept(HttpRequest req, byte[] body, ClientHttpRequestExecution ex) throws IOException {
+        req.getHeaders().setBearerAuth(tokens.current());
+        ClientHttpResponse res = ex.execute(req, body);
+        if (res.getStatusCode().value() == 401) {                     // token expired mid-flight: refresh once, retry once
+            res.close();
+            req.getHeaders().setBearerAuth(tokens.refreshSingleFlight());
+            return ex.execute(req, body);
+        }
+        return res;
+    }
+}
+
+class LoggingInterceptor implements ClientHttpRequestInterceptor {
+    public ClientHttpResponse intercept(HttpRequest req, byte[] body, ClientHttpRequestExecution ex) throws IOException {
+        long t0 = System.nanoTime();
+        ClientHttpResponse res = ex.execute(req, body);              // BufferingClientHttpResponseWrapper → safe to re-read
+        log.info("{} {} → {} in {}ms", req.getMethod(), req.getURI().getPath(),
+                 res.getStatusCode().value(), (System.nanoTime() - t0) / 1_000_000);
+        // log bodies only at DEBUG, truncated, and with secrets/PII masked
+        return res;
+    }
+}
+
+class CorrelationIdInterceptor implements ClientHttpRequestInterceptor {
+    public ClientHttpResponse intercept(HttpRequest req, byte[] body, ClientHttpRequestExecution ex) throws IOException {
+        String id = Optional.ofNullable(MDC.get("traceId")).orElse(UUID.randomUUID().toString());
+        req.getHeaders().set("X-Correlation-Id", id);
+        return ex.execute(req, body);
+    }
+}
+```
+**Note:** `RestTemplate` is in maintenance mode. For new code (Boot 3.2+/Spring 6.1+) use `RestClient` (same blocking model, fluent API, same interceptor concept) or `WebClient` for reactive.
+```java
+RestClient client = RestClient.builder()
+    .baseUrl("https://pricing.internal")
+    .requestFactory(new JdkClientHttpRequestFactory(HttpClient.newBuilder().connectTimeout(Duration.ofMillis(300)).build()))
+    .requestInterceptor(new CorrelationIdInterceptor())
+    .defaultStatusHandler(HttpStatusCode::is5xxServerError, (rq, rs) -> { throw new UpstreamException(rs.getStatusCode()); })
+    .build();
+Price p = client.get().uri("/price/{id}", id).retrieve().body(Price.class);
+```
+
+## 4. Concepts & Internals
+`RestTemplate` creates a request via `ClientHttpRequestFactory`. When interceptors exist it wraps the factory in `InterceptingClientHttpRequestFactory`, which builds an **interceptor chain**: each `intercept()` receives the request, the body bytes, and an `ClientHttpRequestExecution` (the "next" link). Calling `execution.execute()` proceeds down the chain, and the **last** link performs the real HTTP call. You can modify the request before calling `execute`, and wrap or replace the response after. Not calling `execute` short-circuits the chain (stubbing/caching/circuit breaking).
+
+Example order for `[Correlation, Bearer, Logging, Metrics]`: Correlation(before) → Bearer(before) → Logging(before) → Metrics(before) → HTTP → Metrics(after) → Logging(after) → Bearer(after: a 401 check) → Correlation(after).
+
+Typical interceptor use cases: auth header injection, tracing/correlation, logging/metrics, retries, custom error mapping. Compare with a `HandlerInterceptor` (server side, around controllers) and a servlet `Filter` (lowest level, before `DispatcherServlet`).
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** `BufferingClientHttpRequestFactory` buffers entire bodies in memory (do not use it for large downloads: stream them with `ResponseExtractor`). Interceptors hide behavior (a 401 refresh adds latency and a possible double call), so keep them few, ordered, and tested.
+
+**Q: How do you size and tune the Apache HttpClient pool, and what are stale-connection failures?**
+`maxConnPerRoute` bounds concurrency per downstream host (a bulkhead per host, so one slow service cannot consume all 200). Size it from `rps × latency` (Little's law): 500 rps × 0.1 s = 50 connections. Stale connections: a server or NAT/LB silently closes an idle connection; the client's next reuse fails with `Connection reset` or `NoHttpResponseException`. Prevent with `evictIdleConnections`, a connection `timeToLive` below the LB idle timeout (for example below the AWS NLB/ALB idle timeout of 350s/60s), `validateAfterInactivity`, and retry **only idempotent** requests.
+```java
+.setConnectionManager(PoolingHttpClientConnectionManagerBuilder.create()
+    .setDefaultConnectionConfig(ConnectionConfig.custom().setValidateAfterInactivity(TimeValue.ofSeconds(2)).build()).build())
+```
+Alert on pool metrics: `httpcomponents.httpclient.pool.total.pending` > 0.
+
+**Q: Many threads hit 401 at once. How do you refresh the token only once (single-flight)?**
+Without coordination, 200 threads each call the token endpoint (a self-inflicted stampede and possible rate limit).
+```java
+class TokenProvider {
+    private volatile Token token = Token.EMPTY;
+    private final ReentrantLock lock = new ReentrantLock();
+
+    String current() { return token.isExpiringWithin(Duration.ofSeconds(30)) ? refreshSingleFlight() : token.value(); }
+
+    String refreshSingleFlight() {
+        Token seen = token;
+        lock.lock();
+        try {
+            if (token != seen) return token.value();     // someone else already refreshed while we waited
+            token = fetchNew();                           // exactly one network call
+            return token.value();
+        } finally { lock.unlock(); }
+    }
+}
+```
+Refresh proactively before expiry (30–60s margin) to avoid user-visible 401s, and add jitter across pods.
+
+---
+
+# QE. Build a REST API from Controller to DB with Exception Handling; Return a Result Set; Return XML instead of JSON
+
+## 1. Production Outage Scenario
+**Partner integration, 09:05.** A large B2B partner's legacy client sends `Accept: application/xml`. Your API only produces JSON.
+
+- **Metrics:** 100% `406 Not Acceptable` from this client, and its retry loop sends 2,000 rps. A different incident in the same week: a validation failure returned `500` with a **full SQL statement and stack trace** in the body, and an `Order` entity serialized with a lazy relationship caused `LazyInitializationException`, 500s on 14% of requests.
+- **Impact:** partner onboarding blocked, information disclosure (table and column names), and flaky endpoints.
+
+## 2. Root Cause & Broken Code
+```java
+// BROKEN
+@RestController
+class OrderController {
+    @Autowired OrderRepository repo;
+
+    @GetMapping(value = "/orders/{id}", produces = "application/json")      // XML client → 406
+    public Order get(@PathVariable Long id) {
+        return repo.findById(id).get();                                        // NoSuchElementException → 500 + stack trace
+    }                                                                          // returns an entity with lazy items + bidirectional refs
+
+    @PostMapping("/orders")
+    public Order create(@RequestBody Order o) { return repo.save(o); }       // no validation, mass assignment of internal fields
+}
+```
+```yaml
+server.error.include-stacktrace: always
+server.error.include-message: always
+```
+
+## 3. Staff-Level Fix (the whole vertical slice)
+**Dependencies and XML support:**
+```xml
+<dependency><groupId>com.fasterxml.jackson.dataformat</groupId><artifactId>jackson-dataformat-xml</artifactId></dependency>
+```
+Adding it to the classpath registers `MappingJackson2XmlHttpMessageConverter` automatically; content negotiation then picks JSON or XML from the `Accept` header.
+
+**Layers:**
+```java
+// --- API contract (DTOs, never entities) ---
+public record CreateOrderRequest(
+    @NotBlank @Size(max = 40) String customerId,
+    @NotEmpty @Size(max = 100) List<@Valid Line> lines) {
+    public record Line(@NotBlank String sku, @Positive int qty) {}
+}
+@JacksonXmlRootElement(localName = "order")
+public record OrderDto(long id, String customerId, BigDecimal total, Instant createdAt,
+                       @JacksonXmlElementWrapper(localName = "lines") @JacksonXmlProperty(localName = "line") List<LineDto> lines) {}
+
+// --- Controller ---
+@RestController
+@RequestMapping(path = "/api/v1/orders",
+    produces = { MediaType.APPLICATION_JSON_VALUE, MediaType.APPLICATION_XML_VALUE })
+@Validated
+class OrderController {
+    private final OrderService svc;
+    OrderController(OrderService svc) { this.svc = svc; }
+
+    @GetMapping("/{id}")
+    OrderDto get(@PathVariable @Positive long id) { return svc.get(id); }
+
+    @GetMapping
+    Page<OrderSummary> list(@RequestParam String customerId,
+                            @PageableDefault(size = 20, sort = "createdAt", direction = DESC) Pageable page) {
+        return svc.list(customerId, page);                               // never return an unbounded list
+    }
+
+    @PostMapping(consumes = { MediaType.APPLICATION_JSON_VALUE, MediaType.APPLICATION_XML_VALUE })
+    ResponseEntity<OrderDto> create(@Valid @RequestBody CreateOrderRequest r, UriComponentsBuilder ub) {
+        OrderDto o = svc.create(r);
+        return ResponseEntity.created(ub.path("/api/v1/orders/{id}").build(o.id())).body(o);
+    }
+}
+
+// --- Service ---
+@Service
+class OrderService {
+    private final OrderRepository repo; private final OrderMapper mapper;
+    OrderService(OrderRepository repo, OrderMapper mapper) { this.repo = repo; this.mapper = mapper; }
+
+    @Transactional(readOnly = true)
+    OrderDto get(long id) {
+        return repo.findWithLinesById(id).map(mapper::toDto).orElseThrow(() -> new OrderNotFoundException(id));
+    }
+    @Transactional
+    OrderDto create(CreateOrderRequest r) { return mapper.toDto(repo.save(mapper.toEntity(r))); }
+}
+
+// --- Repository (JPA) ---
+interface OrderRepository extends JpaRepository<OrderEntity, Long> {
+    @EntityGraph(attributePaths = "lines")                                   // avoids lazy init and N+1 for this use case
+    Optional<OrderEntity> findWithLinesById(Long id);
+
+    @Query("select new com.acme.OrderSummary(o.id, o.createdAt, o.total) from OrderEntity o where o.customerId = :c")
+    Page<OrderSummary> findSummaries(@Param("c") String customerId, Pageable p);   // interface/constructor projection: only needed columns
+}
+
+@Entity @Table(name = "orders", indexes = @Index(name = "ix_orders_cust_created", columnList = "customerId, createdAt"))
+class OrderEntity {
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY) Long id;
+    @Version long version;
+    @Column(nullable = false) String customerId;
+    @OneToMany(mappedBy = "order", cascade = ALL, orphanRemoval = true) List<LineEntity> lines = new ArrayList<>();
+    ...
+}
+```
+**Returning a result set from a query (the "how to connect to DB and return the result" question):**
+```java
+// Spring Boot auto-configures DataSource (Hikari) and JdbcTemplate from spring.datasource.*
+@Repository
+class OrderReadRepo {
+    private final JdbcTemplate jdbc;
+    OrderReadRepo(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+
+    List<OrderSummary> findByCustomer(String customerId, int limit) {
+        return jdbc.query("""
+            SELECT id, created_at, total FROM orders
+            WHERE customer_id = ? ORDER BY created_at DESC LIMIT ?""",               // parameters → no SQL injection
+            (rs, i) -> new OrderSummary(rs.getLong("id"), rs.getTimestamp("created_at").toInstant(), rs.getBigDecimal("total")),
+            customerId, limit);
+    }
+}
+
+// What JdbcTemplate does for you (plain JDBC): get connection, prepare, execute, map ResultSet, close everything
+try (Connection c = dataSource.getConnection();
+     PreparedStatement ps = c.prepareStatement("SELECT id, total FROM orders WHERE customer_id = ?")) {
+    ps.setString(1, customerId);
+    try (ResultSet rs = ps.executeQuery()) {
+        List<OrderSummary> out = new ArrayList<>();
+        while (rs.next()) out.add(new OrderSummary(rs.getLong("id"), rs.getBigDecimal("total")));
+        return out;
+    }
+}   // try-with-resources returns the connection to the pool: forgetting this is the classic pool-exhaustion bug
+```
+```yaml
+spring:
+  datasource: { url: ${DB_URL}, username: ${DB_USER}, password: ${DB_PASSWORD} }
+  jpa: { open-in-view: false, hibernate.ddl-auto: validate }
+```
+**Centralized exception handling (RFC 9457 `ProblemDetail`, works for JSON *and* XML):**
+```java
+@RestControllerAdvice
+class GlobalExceptionHandler extends ResponseEntityExceptionHandler {          // handles MVC exceptions → ProblemDetail
+    @ExceptionHandler(OrderNotFoundException.class)
+    ProblemDetail notFound(OrderNotFoundException e) {
+        var p = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, "Order " + e.id() + " not found");
+        p.setType(URI.create("https://api.example.com/problems/order-not-found")); return p;
+    }
+    @ExceptionHandler(OptimisticLockingFailureException.class)
+    ProblemDetail conflict(OptimisticLockingFailureException e) { return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, "Concurrent modification, retry"); }
+
+    @ExceptionHandler(DataIntegrityViolationException.class)
+    ProblemDetail integrity(DataIntegrityViolationException e) {
+        log.warn("integrity violation", e);                                       // details only in logs
+        return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, "Request conflicts with existing data");
+    }
+    @Override protected ResponseEntity<Object> handleMethodArgumentNotValid(MethodArgumentNotValidException ex, HttpHeaders h,
+                                                                           HttpStatusCode s, WebRequest r) {
+        var p = ProblemDetail.forStatus(HttpStatus.UNPROCESSABLE_ENTITY);
+        p.setProperty("errors", ex.getFieldErrors().stream().map(f -> Map.of("field", f.getField(), "message", f.getDefaultMessage())).toList());
+        return ResponseEntity.unprocessableEntity().body(p);
+    }
+    @ExceptionHandler(Exception.class)
+    ProblemDetail fallback(Exception e) {
+        String id = UUID.randomUUID().toString();
+        log.error("unhandled errorId={}", id, e);
+        var p = ProblemDetail.forStatusAndDetail(HttpStatus.INTERNAL_SERVER_ERROR, "Unexpected error");
+        p.setProperty("errorId", id); return p;                                   // client quotes the ID; no internals leaked
+    }
+}
+```
+```yaml
+server.error: { include-stacktrace: never, include-message: never, include-binding-errors: never }
+spring.mvc.problemdetails.enabled: true
+```
+**Returning XML instead of JSON for one endpoint, or by default:**
+```java
+@GetMapping(value = "/legacy/orders/{id}", produces = MediaType.APPLICATION_XML_VALUE)   // always XML
+@GetMapping(value = "/orders/{id}")                                                      // negotiated: Accept: application/xml → XML
+```
+```java
+@Configuration
+class WebCfg implements WebMvcConfigurer {
+    @Override public void configureContentNegotiation(ContentNegotiationConfigurer c) {
+        c.defaultContentType(MediaType.APPLICATION_JSON).favorParameter(true).parameterName("format")   // ?format=xml (query-param strategy)
+         .mediaType("xml", MediaType.APPLICATION_XML).mediaType("json", MediaType.APPLICATION_JSON);
+    }
+}
+```
+Plain text: `produces = MediaType.TEXT_PLAIN_VALUE` and return a `String` (handled by `StringHttpMessageConverter`).
+
+## 4. Concepts & Internals
+**Content negotiation:** `ContentNegotiationManager` determines the requested media types (the `Accept` header; optionally a query parameter, since URL suffix matching was removed), intersects them with `produces` and with the registered `HttpMessageConverter`s that can write the return type, sorts by quality (`q=`) and specificity, and picks the first. None matches → **406**. For request bodies the `Content-Type` header selects the reading converter; no match → **415**.
+
+**`@ExceptionHandler` resolution:** exceptions thrown in a controller go to `ExceptionHandlerExceptionResolver`, which looks for the most specific `@ExceptionHandler` in the controller, then in `@ControllerAdvice` beans (by order), then `ResponseStatusExceptionResolver`, then `DefaultHandlerExceptionResolver` (framework exceptions → 4xx). Anything unresolved reaches the container's `/error` (`BasicErrorController`).
+
+**Entities vs DTOs:** exposing entities leaks internals, couples the API to the schema, triggers lazy-loading exceptions and bidirectional recursion, and allows mass assignment. Use records/DTOs plus a mapper (MapStruct).
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** DTOs and mappers are more code, XML support doubles the contract surface (schema, namespaces, versioning), and `ProblemDetail` is a (good) client-contract change. `@EntityGraph`/fetch joins fix N+1 but can produce large joins or break pagination (collection fetch join + `Pageable` paginates in memory).
+
+**Q: Paginate a large table correctly: offset vs keyset, and what is the N+1 problem here?**
+`OFFSET 1000000 LIMIT 20` scans and discards a million rows (O(offset)). **Keyset (seek) pagination** uses the last seen sort key and an index, so each page is O(page size) and stable under inserts.
+```java
+@Query("""
+    select new com.acme.OrderSummary(o.id, o.createdAt, o.total) from OrderEntity o
+    where o.customerId = :c and (o.createdAt < :ts or (o.createdAt = :ts and o.id < :id))
+    order by o.createdAt desc, o.id desc""")
+List<OrderSummary> nextPage(@Param("c") String c, @Param("ts") Instant ts, @Param("id") long id, Pageable limit);
+// client sends the opaque cursor = base64(createdAt,id) of the last row; response includes nextCursor
+```
+Backed by the index `(customer_id, created_at DESC, id DESC)`. **N+1:** loading 20 orders and then lazily loading `lines` for each one issues 1 + 20 queries. Fix with `@EntityGraph`/`join fetch` for single-entity reads, `@BatchSize`/`default_batch_fetch_size=50` for lists, or DTO projections that select only what is needed. Detect with Hibernate statistics or Datasource-Proxy in tests (assert the query count).
+
+**Q: What are the security issues of accepting XML, and how do you mitigate them?**
+XML parsers enable **XXE** (external entities reading local files or making SSRF requests), **billion laughs** (entity-expansion DoS), and large-payload memory attacks. Jackson's XML module uses StAX; it does not process external entities when configured safely, but configure it explicitly and limit sizes.
+```java
+@Bean Jackson2ObjectMapperBuilderCustomizer xmlHardening() {
+    return b -> b.postConfigurer(m -> {
+        if (m instanceof XmlMapper x) {
+            XMLInputFactory f = x.getFactory().getXMLInputFactory();
+            f.setProperty(XMLInputFactory.SUPPORT_DTD, false);                      // no DTDs → no XXE/billion laughs
+            f.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+        }
+    });
+}
+```
+```yaml
+server.tomcat.max-swallow-size: 2MB
+spring.servlet.multipart.max-request-size: 2MB
+```
+Also cap the nesting depth and body size (`StreamReadConstraints` in Jackson 2.15+), validate against an XSD at the gateway for external partners, and apply the same authentication and rate limits as JSON.
+
+---
+
+**Batch 6 done.** Say "continue" for Batch 7, the remaining `spring` items: the Amazon order-placing microservice design (controller → service → DB schema → exception handling), `spring-boot-security` basics, config for multiple microservices with Spring Cloud Config, `@Profile`, and AOP.
+
+
+---
+
+# BATCH 7 — spring (final batch): Order microservice design, Config across microservices + Spring Cloud Config, `@Profile`, AOP, legacy Spring Security snippet
+Covers: (A) Design a microservice for placing an order on Amazon (controller → service → data layer → DB design → exception handling), (B) Q18 + Q19 Handling configuration for different microservices and Spring Cloud Config Server, (C) Q20 `@Profile`, (D) Q22 AOP in Spring with an example, (E) The `spring-boot security` snippet in the file (`WebSecurityConfigurerAdapter`) and its modern equivalent.
+Follow-up answers are included inside each question (section 5).
+
+---
+
+# QA. Design a Microservice for Placing an Order (Amazon-style)
+
+## 1. Production Outage Scenario
+**Prime Day, 00:00:03.** A limited-stock item (500 units) goes live and 40,000 customers click "Place order" within seconds.
+
+- **Metrics:** 1,100 orders accepted for 500 units (**oversell**). Order-service DB shows lock wait timeouts and `deadlock detected`, p99 from 200ms to 25s, and the Hikari pool is exhausted. 380 customers were charged twice because mobile clients retried after timeouts.
+- **Impact:** cancellations, refunds, customer-support surge, and a regulatory-style audit of duplicate charges.
+
+## 2. Root Cause & Broken Code
+Check-then-act race on inventory, a remote payment call inside a DB transaction, and no idempotency.
+```java
+// BROKEN
+@Transactional
+public Order place(OrderRequest r) {
+    Inventory inv = inventoryRepo.findBySku(r.sku());                 // read: 500
+    if (inv.getAvailable() < r.qty()) throw new RuntimeException("out of stock");
+    inv.setAvailable(inv.getAvailable() - r.qty());                  // write: lost update under concurrency
+    paymentClient.charge(r.card(), total(r));                        // 3s remote call while holding a DB lock + connection
+    return orderRepo.save(new Order(r));                             // no idempotency key, nothing published
+}
+```
+
+## 3. Staff-Level Fix
+**Data model (PostgreSQL):**
+```sql
+CREATE TABLE orders (
+  id            uuid PRIMARY KEY,
+  customer_id   uuid        NOT NULL,
+  status        text        NOT NULL CHECK (status IN ('PENDING','RESERVED','PAID','CONFIRMED','CANCELLED','FAILED')),
+  total_amount  numeric(12,2) NOT NULL,
+  currency      char(3)     NOT NULL,
+  version       bigint      NOT NULL DEFAULT 0,               -- optimistic locking
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  updated_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_orders_customer_created ON orders (customer_id, created_at DESC);
+
+CREATE TABLE order_item (
+  order_id uuid REFERENCES orders(id), line_no int, sku text NOT NULL, qty int NOT NULL CHECK (qty > 0),
+  unit_price numeric(12,2) NOT NULL,                          -- price snapshot at order time
+  PRIMARY KEY (order_id, line_no)
+);
+
+CREATE TABLE inventory (sku text PRIMARY KEY, available int NOT NULL CHECK (available >= 0), reserved int NOT NULL DEFAULT 0);
+
+CREATE TABLE reservation (order_id uuid, sku text, qty int, expires_at timestamptz NOT NULL,
+                          PRIMARY KEY (order_id, sku));
+
+CREATE TABLE idempotency (key text PRIMARY KEY, request_hash text NOT NULL, order_id uuid, created_at timestamptz DEFAULT now());
+
+CREATE TABLE order_status_history (order_id uuid, status text, at timestamptz DEFAULT now(), reason text);
+
+CREATE TABLE outbox (id uuid PRIMARY KEY, aggregate_id uuid, type text, payload jsonb, created_at timestamptz DEFAULT now(), published_at timestamptz);
+```
+**Atomic reservation (no check-then-act):**
+```java
+// One statement is atomic: the DB serializes concurrent updates on the same row
+int ok = jdbc.update("""
+    UPDATE inventory SET available = available - ?, reserved = reserved + ?
+    WHERE sku = ? AND available >= ?""", qty, qty, sku, qty);
+if (ok == 0) throw new OutOfStockException(sku);        // exactly 500 succeed for 500 units
+```
+**Flow: place the order quickly, then complete it with a saga:**
+```java
+@RestController @RequestMapping("/api/v1/orders")
+class OrderController {
+    @PostMapping
+    ResponseEntity<OrderResponse> place(@RequestHeader("Idempotency-Key") String key,
+                                        @AuthenticationPrincipal Jwt jwt,
+                                        @Valid @RequestBody PlaceOrderRequest r, UriComponentsBuilder ub) {
+        var res = svc.place(key, UUID.fromString(jwt.getSubject()), r);
+        return ResponseEntity.status(res.created() ? 202 : 200)          // 202: accepted, processing continues
+            .location(ub.path("/api/v1/orders/{id}").build(res.orderId())).body(res.body());
+    }
+    @GetMapping("/{id}") OrderResponse get(@PathVariable UUID id, @AuthenticationPrincipal Jwt jwt) { return svc.get(id, UUID.fromString(jwt.getSubject())); }
+}
+
+@Service
+class OrderService {
+    @Transactional
+    PlaceResult place(String key, UUID customerId, PlaceOrderRequest r) {
+        String hash = sha256(json(r));
+        var existing = idemRepo.findById(key);
+        if (existing.isPresent()) {                                         // replay of the same request
+            if (!existing.get().requestHash().equals(hash)) throw new IdempotencyConflictException(key);
+            return PlaceResult.replay(existing.get().orderId());
+        }
+        UUID orderId = UUID.randomUUID();
+        try { idemRepo.insert(key, hash, orderId); }                         // PK: a concurrent duplicate fails here
+        catch (DuplicateKeyException e) { throw new RequestInProgressException(key); }   // 409 + Retry-After
+
+        var items = pricing.priceFromCatalog(r.items());                     // server-side prices, never trust client prices
+        reserve(items);                                                      // atomic UPDATEs, throws OutOfStockException
+        orderRepo.insert(orderId, customerId, "RESERVED", items);
+        history.add(orderId, "RESERVED");
+        outbox.add(orderId, "OrderReserved", new OrderReserved(orderId, customerId, items.total()));  // same tx
+        return PlaceResult.created(orderId);
+    }
+}
+// Payment is requested by an event (OrderReserved → payment-service → PaymentCaptured/PaymentFailed).
+// No remote call inside the DB transaction.
+@KafkaListener(topics = "payments.events")
+@Transactional
+void on(PaymentEvent e) {
+    Order o = orderRepo.findForUpdate(e.orderId());                         // SELECT ... FOR UPDATE or @Version
+    if (o.status().isTerminal()) return;                                    // idempotent consumer
+    switch (e.type()) {
+        case CAPTURED -> o.transitionTo(PAID);                              // state machine validates the transition
+        case FAILED   -> { o.transitionTo(CANCELLED); releaseReservation(o); }
+    }
+    outbox.add(o.id(), "Order" + o.status(), ...);
+}
+```
+**Exception handling:**
+```java
+@RestControllerAdvice
+class OrderErrors extends ResponseEntityExceptionHandler {
+    @ExceptionHandler(OutOfStockException.class)        ProblemDetail oos(OutOfStockException e)    { return pd(409, "Item out of stock", "sku", e.sku()); }
+    @ExceptionHandler(IdempotencyConflictException.class) ProblemDetail idem(RuntimeException e)    { return pd(422, "Idempotency-Key reused with a different request", null, null); }
+    @ExceptionHandler(RequestInProgressException.class) ResponseEntity<ProblemDetail> busy(RequestInProgressException e) {
+        return ResponseEntity.status(409).header("Retry-After", "1").body(pd(409, "Request already in progress", null, null)); }
+    @ExceptionHandler(OptimisticLockingFailureException.class) ProblemDetail ol(Exception e)         { return pd(409, "Concurrent modification, retry", null, null); }
+    @ExceptionHandler(Exception.class)                  ProblemDetail any(Exception e)              { log.error("unhandled", e); return pd(500, "Unexpected error", null, null); }
+}
+```
+```yaml
+spring.datasource.hikari: { maximum-pool-size: 20, connection-timeout: 1500 }
+spring.jpa.open-in-view: false
+resilience4j.ratelimiter.instances.placeOrder: { limit-for-period: 20, limit-refresh-period: 1s, timeout-duration: 0 }
+```
+
+## 4. Concepts & Internals
+- **Aggregate and state machine:** the `Order` aggregate owns its legal transitions: `PENDING → RESERVED → PAID → CONFIRMED`, with `CANCELLED/FAILED` from earlier states. Illegal transitions throw, so late or duplicate events cannot corrupt state.
+- **Atomic conditional update** relies on row-level locks: concurrent `UPDATE ... WHERE available >= ?` statements on the same row run one after another, and each re-evaluates the predicate against the latest committed value (Postgres READ COMMITTED re-checks the updated row).
+- **Saga with orchestration/choreography** (Q30): reserve → pay → confirm, with compensations (release reservation, refund). **Outbox** gives atomic "state change + event".
+- **Reservation expiry:** a reservation holds stock only for N minutes. A scheduler (ShedLock) releases expired reservations, so abandoned checkouts do not hold inventory forever.
+- Layers: controller (HTTP only), service (use cases, transactions), domain (rules), repository (persistence), outbox relay (messaging).
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** asynchronous payment means the client sees `202 PENDING` and must poll or get a push/webhook (a more complex UX). Reservations need expiry jobs and reconciliation. Price snapshots duplicate data. Eventual consistency between order and inventory needs monitoring.
+
+**Q: One SKU gets 10k rps. A single inventory row becomes a lock hot spot. What do you do?**
+Row-level serialization caps throughput at roughly 1 / (lock hold time) (a few thousand updates/s at best). Options:
+1. **Pre-reserve in Redis** with an atomic Lua script (the fast gate), then persist asynchronously and reconcile with the DB as the source of truth.
+2. **Shard the stock** into N counters (`sku#0..sku#9`) and decrement a random shard that has stock. This spreads the contention but complicates "last units" handling.
+3. **Queue the purchase** for the flash item (a virtual waiting room), so the DB sees controlled load.
+```lua
+-- KEYS[1] = stock:sku, ARGV[1] = qty
+local s = tonumber(redis.call('GET', KEYS[1]) or '0')
+if s >= tonumber(ARGV[1]) then
+  redis.call('DECRBY', KEYS[1], ARGV[1]); return 1
+end
+return 0
+```
+```java
+boolean gate = Boolean.TRUE.equals(redis.execute(decrScript, List.of("stock:" + sku), String.valueOf(qty)));
+if (!gate) throw new OutOfStockException(sku);          // fast reject: rejects 39,500 requests without touching the DB
+// then the DB UPDATE is the final authority; on DB failure, INCRBY to give the units back
+```
+Redis is a gate, not the source of truth. A restart or failover can lose counts, so rebuild the counters from the DB and keep the DB's conditional `UPDATE` as the final guard against oversell.
+
+**Q: A payment is authorized but the "payment succeeded" event never arrives (or arrives after the reservation expired). How do you make this safe?**
+Make every step re-entrant and add a reconciler:
+- On `PAID` for an order already `CANCELLED` (reservation expired), **do not resurrect it silently**: try to re-reserve; if that fails, **auto-refund** and notify.
+- A **timeout job** queries the payment provider for `PENDING` orders older than N minutes (using the provider's idempotency key / payment-intent id) and applies the real outcome.
+```java
+@Scheduled(fixedDelay = 30_000)
+@SchedulerLock(name = "reconcilePayments", lockAtMostFor = "PT2M")
+void reconcile() {
+    orderRepo.findStale(Status.RESERVED, Duration.ofMinutes(5)).forEach(o -> {
+        var p = paymentClient.lookup(o.paymentIntentId());           // source of truth
+        switch (p.status()) {
+            case SUCCEEDED -> handler.on(new PaymentEvent(CAPTURED, o.id()));    // same idempotent handler
+            case FAILED, CANCELED -> handler.on(new PaymentEvent(FAILED, o.id()));
+            default -> { if (o.age().compareTo(HARD_TIMEOUT) > 0) { paymentClient.cancel(o.paymentIntentId()); handler.on(new PaymentEvent(FAILED, o.id())); } }
+        }
+    });
+}
+```
+Both the event path and the reconciler call the same idempotent state-machine handler, so ordering and duplicates are harmless.
+
+---
+
+# QB. Q18 + Q19: Handling Configuration for Many Microservices, and Spring Cloud Config Server
+
+## 1. Production Outage Scenario
+**Monday 08:00 deploy window.** 60 microservices restart for a patch. The Config Server pod is OOM-killed by the simultaneous load at the same moment.
+
+- **Metrics:** 52 of 60 services in `CrashLoopBackOff` (`Could not locate PropertySource: I/O error on GET request for http://config:8888`), a startup storm of retries hammering the Config Server, and the status page red for 25 minutes.
+- **Earlier incident:** someone changed `http.client.timeout=30000` → `300` in the **shared** `application.yml` of the config repo. A `/actuator/busrefresh` pushed it to all services in seconds, and everything started timing out.
+
+## 2. Root Cause & Broken Code
+The Config Server was a **hard bootstrap dependency and a single point of failure**, and a shared global property was changed with **no staged rollout and no validation**.
+```yaml
+# BROKEN (client)
+spring:
+  application.name: orders
+  config.import: configserver:http://config:8888      # NOT optional → fail at startup if unreachable
+  cloud.config.fail-fast: true
+# BROKEN (server): 1 replica, no cache, git clone on every request
+spring.cloud.config.server.git:
+  uri: https://git.example.com/config-repo
+  force-pull: true
+```
+```
+config-repo/application.yml     # shared by ALL services: edited by anyone, auto-refreshed everywhere
+```
+
+## 3. Staff-Level Fix
+**Server (HA, cached, versioned):**
+```java
+@SpringBootApplication @EnableConfigServer
+class ConfigServerApp { public static void main(String[] a) { SpringApplication.run(ConfigServerApp.class, a); } }
+```
+```yaml
+spring:
+  cloud.config.server:
+    git:
+      uri: ssh://git@git.example.com/platform/config-repo.git
+      default-label: main
+      search-paths: "{application}"              # folder per service
+      clone-on-start: true
+      refresh-rate: 60
+      basedir: /var/config-cache                 # disk copy survives Git outages
+      timeout: 5
+    encrypt.enabled: true
+  security.user: { name: ${CFG_USER}, password: ${CFG_PASS} }
+encrypt.key-store: { location: file:/secrets/config.jks, alias: cfg, password: ${KS_PASS} }
+```
+Run ≥ 2 replicas behind a Service, with a PodDisruptionBudget. Put the Git repo behind a webhook plus a pull-request check (schema validation and a dry-run).
+
+**Client (resilient):**
+```yaml
+spring:
+  application.name: orders
+  config.import: "optional:configserver:http://config:8888"   # app starts with local defaults if unreachable
+  cloud.config:
+    label: ${CONFIG_LABEL:main}                                # pin to a tag/branch: promote deliberately
+    fail-fast: false
+    retry: { max-attempts: 6, initial-interval: 1000, multiplier: 1.5, max-interval: 10000 }   # needs spring-retry
+  profiles.active: prod
+```
+```java
+@ConfigurationProperties("orders.http") @Validated
+record HttpProps(@DurationMin(millis = 500) Duration timeout, @Min(1) @Max(200) int maxConnections) {}
+// A bad value fails validation → startup/refresh REJECTED instead of silently applied
+```
+```java
+@RefreshScope @Component
+class FeatureToggles { @Value("${orders.feature.newPricing:false}") boolean newPricing; }
+```
+**Layout and precedence in the config repo:**
+```
+config-repo/
+  application.yml                 # truly global (logging pattern, management endpoints)
+  application-prod.yml            # global per profile
+  orders/orders.yml               # per service
+  orders/orders-prod.yml          # per service + profile (highest precedence of these)
+```
+**Alternative worth stating:** *GitOps without a runtime config server*. Helm values or Kustomize overlays per environment produce ConfigMaps/Secrets, mounted as files or env vars (`spring.config.import=optional:configtree:/etc/config/`). Argo CD/Flux roll the change out with the same progressive delivery as code. Fewer moving parts, no runtime dependency. Choose Config Server when you need **runtime refresh**, centralized encryption, or many non-Kubernetes deployments.
+
+## 4. Concepts & Internals
+**Handling configuration across microservices (answer to Q18):**
+1. **Externalize** (twelve-factor): no config baked into the image.
+2. **Layer it:** global defaults → environment → service → instance, with a documented precedence.
+3. **Secrets separate** from config (Vault, AWS Secrets Manager, K8s Secrets via External Secrets).
+4. **Version and audit** (Git history, tags per release, who changed what).
+5. **Validate** (`@ConfigurationProperties` + `@Validated`, a CI schema check).
+6. **Roll out progressively** (canary label, per-service refresh).
+7. Prefer **immutable config per deploy** for most things, and runtime refresh only for operational toggles.
+
+**How Spring Cloud Config works (Q19):** `config.import=configserver:` makes the client call `GET /{application}/{profile}/{label}` on the server. The server's `EnvironmentRepository` (Git, Vault, JDBC, S3) reads the matching files, merges them by precedence (`{app}-{profile}.yml` > `{app}.yml` > `application-{profile}.yml` > `application.yml`), and returns JSON `PropertySource`s that the client adds to its `Environment` **above** packaged `application.yml`. `{cipher}...` values are decrypted by the server (or the client). **Refresh:** `POST /actuator/refresh` re-reads the config and rebinds `@RefreshScope` beans and `@ConfigurationProperties`; Spring Cloud Bus (Kafka/RabbitMQ) broadcasts a refresh to many instances.
+
+Example request: `GET http://config:8888/orders/prod/main` returns the merged properties from `orders/orders-prod.yml`, `orders/orders.yml`, `application-prod.yml`, `application.yml`.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** another critical platform component to run (HA, security, monitoring). Startup coupling: optional import trades "fail loudly" for "start with defaults", which can itself be dangerous, so keep **safe defaults** and alert on "config server unreachable at boot". Runtime refresh makes behavior harder to reason about than immutable deploys.
+
+**Q: How do you roll out a risky config change safely (the fleet-wide timeout incident)?**
+Treat config like code:
+1. PR in the config repo with CI validation (schema, `@ConfigurationProperties` binding test, linting for dangerous ranges).
+2. **Scope it:** change the service-level file, not the global one, unless it is truly global.
+3. **Canary:** point one instance or one environment to a feature branch/label (`CONFIG_LABEL=canary-timeout`), watch SLOs, then merge.
+4. **Targeted refresh:** refresh one instance, not the whole bus (`/actuator/busrefresh/orders:prod:1`), and cap the blast radius with a destination filter.
+5. **Rollback** by Git revert + refresh, and keep refresh itself idempotent.
+```java
+@Test void configBindsAndIsSane() {
+    new ApplicationContextRunner().withUserConfiguration(CfgProps.class)
+        .withPropertyValues("orders.http.timeout=300ms", "orders.http.max-connections=50")
+        .run(ctx -> assertThat(ctx).hasFailed());           // 300ms violates @DurationMin(500ms) → rejected in CI
+}
+```
+
+**Q: `@RefreshScope` pitfalls: what does and does not refresh?**
+- Refreshes: `@RefreshScope` beans (destroyed and recreated lazily on the next call) and `@ConfigurationProperties` beans (rebound in place).
+- Does **not** refresh safely: a `DataSource`/Hikari pool (recreating it drops connections; Hikari properties are fixed after start), thread pools, Kafka consumers/producers, Tomcat settings, anything captured in `final` fields or `@Value` on a non-refresh bean.
+- Pitfalls: a `@RefreshScope` bean is a **proxy**, so a refresh in the middle of a request can change behavior between two calls, and it is destroyed and recreated (state in it is lost). Singletons holding a reference to the old value keep it.
+```java
+@Component
+class RateLimitSettings {
+    private volatile int rps;                                       // read via getter each time
+    @EventListener(EnvironmentChangeEvent.class)
+    void on(EnvironmentChangeEvent e) { if (e.getKeys().contains("orders.rps")) this.rps = env.getProperty("orders.rps", Integer.class, 100); }
+}
+```
+Prefer redeploying for structural changes, and use refresh only for toggles and tuning values that are read dynamically.
+
+---
+
+# QC. Q20: `@Profile` (in depth)
+
+## 1. Production Outage Scenario
+**Staging-turned-production cutover, 07:50.** The new prod namespace is created from a staging template where `SPRING_PROFILES_ACTIVE` was set by a CI variable that did not exist yet in prod.
+
+- **Symptoms:** the service starts with the `default` profile. Auth looks like it works for the web app, but a scanner finds `/api/**` open: every request is treated as an admin. A `DevSecurityConfig` annotated `@Profile("!prod")` (meaning "everything except prod") became active because **no profile was active at all**.
+- **Impact:** 40 minutes of unauthenticated access to customer records.
+
+## 2. Root Cause & Broken Code
+Negated profile expressions are **active by default** when no profile is set, so "dev-only" convenience code became the unprofiled behavior.
+```java
+// BROKEN
+@Configuration
+@Profile("!prod")                                  // active in ANY environment that isn't explicitly "prod": including "none"
+class DevSecurityConfig {
+    @Bean SecurityFilterChain open(HttpSecurity http) throws Exception {
+        return http.authorizeHttpRequests(a -> a.anyRequest().permitAll()).csrf(c -> c.disable()).build();
+    }
+}
+@Configuration @Profile("prod") class ProdSecurityConfig { /* real rules */ }
+```
+
+## 3. Staff-Level Fix
+**Rule: dangerous behavior must be opt-in with a positive profile; the default must be the safe one.**
+```java
+@Configuration
+class SecurityConfig {
+    @Bean
+    @Order(Ordered.LOWEST_PRECEDENCE)
+    SecurityFilterChain secure(HttpSecurity http) throws Exception {          // NO @Profile: always present, always safe
+        return http.authorizeHttpRequests(a -> a.anyRequest().authenticated())
+                   .oauth2ResourceServer(o -> o.jwt(Customizer.withDefaults())).build();
+    }
+}
+
+@Configuration
+@Profile("local")                                                              // positive, explicit opt-in
+class LocalOverrides {
+    @Bean @Order(1)
+    SecurityFilterChain localOpen(HttpSecurity http) throws Exception {
+        return http.securityMatcher("/api/dev/**").authorizeHttpRequests(a -> a.anyRequest().permitAll()).build();
+    }
+}
+
+@Component
+class ProfileGuard {                                                           // a tripwire for misconfigured environments
+    ProfileGuard(Environment env, @Value("${APP_ENV:unknown}") String appEnv) {
+        boolean local = env.acceptsProfiles(Profiles.of("local"));
+        if (local && !"local".equals(appEnv)) throw new IllegalStateException("local profile active in " + appEnv);
+        if (!local && env.getActiveProfiles().length == 0) throw new IllegalStateException("No active profile: refusing to start");
+    }
+}
+```
+```yaml
+# application.yml
+spring.profiles.group:
+  prod:  [ "aws", "hardened" ]
+  local: [ "h2", "mockserver" ]
+```
+```java
+// tests: pin the behavior of each profile
+@SpringBootTest @ActiveProfiles("prod")
+class ProdSecurityTest { @Test void apiRequiresAuth() throws Exception { mvc.perform(get("/api/orders")).andExpect(status().isUnauthorized()); } }
+
+@SpringBootTest   // NO profile
+class NoProfileTest { @Test void failsClosed() throws Exception { mvc.perform(get("/api/orders")).andExpect(status().isUnauthorized()); } }
+```
+
+## 4. Concepts & Internals
+- **`@Profile`** conditionally registers a bean or configuration class based on the active profiles in the `Environment`. It is a `@Conditional` (`ProfileCondition`).
+- **Expressions:** `@Profile("prod")`, `@Profile({"dev","qa"})` (OR), `@Profile("prod & eu")`, `@Profile("!prod")`, `@Profile("(a | b) & !c")`.
+- **Activation:** `spring.profiles.active` (property/env var `SPRING_PROFILES_ACTIVE`/`-Dspring.profiles.active`/`SpringApplication.setAdditionalProfiles`), `spring.profiles.include` (additive, only in non-profile-specific files), **profile groups** (`spring.profiles.group.x`), and `@ActiveProfiles` in tests. If none is active, the profile named **`default`** is active (`@Profile("default")` beans apply only then).
+- **Profile-specific files:** `application-{profile}.yml/.properties` override `application.yml`, and multi-document YAML with `spring.config.activate.on-profile`.
+- **At runtime:** `environment.acceptsProfiles(Profiles.of("prod"))`.
+
+Example: `SPRING_PROFILES_ACTIVE=prod` → `ProdSecurityConfig` active, `!prod` beans inactive, `application-prod.yml` loaded. With nothing set → profile `default`, `!prod` beans **active**, which is how this outage happened.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** profiles couple environment differences to code paths, which makes "works in staging" less informative. Too many profile combinations explode the test matrix. Prefer *configuration differences* (values) over *code differences* (beans) where possible.
+
+**Q: `@Profile` vs `@ConditionalOnProperty` vs `@ConditionalOnExpression`: when do you use which?**
+- `@Profile`: coarse, *environment* identity (local/test/prod). Use for "which set of infrastructure beans".
+- `@ConditionalOnProperty(name="feature.x.enabled", havingValue="true")`: **feature or implementation toggles**; works with env vars, Config Server, and `matchIfMissing=false` makes it opt-in. Best default for toggles.
+- `@ConditionalOnExpression("${a} and ${b}")`: SpEL combos (use sparingly, since errors show only at runtime).
+```java
+@Bean @ConditionalOnProperty(name = "payments.gateway", havingValue = "stripe")  PaymentGateway stripe() {...}
+@Bean @ConditionalOnProperty(name = "payments.gateway", havingValue = "mock")    PaymentGateway mock()   {...}   // no matchIfMissing → missing property = no bean = startup failure (good)
+```
+
+**Q: How do you test profile-dependent wiring without booting the whole app?**
+```java
+class ProfileWiringTest {
+    private final ApplicationContextRunner runner = new ApplicationContextRunner()
+        .withUserConfiguration(GatewayConfig.class);
+
+    @Test void prodUsesStripe() {
+        runner.withPropertyValues("spring.profiles.active=prod").run(ctx ->
+            assertThat(ctx.getBean(PaymentGateway.class)).isInstanceOf(StripeGateway.class));
+    }
+    @Test void noProfileFailsClosed() {
+        runner.run(ctx -> assertThat(ctx).hasFailed());
+    }
+}
+```
+This runs in milliseconds and covers every profile combination in CI.
+
+---
+
+# QD. Q22: AOP in Spring and an Example
+
+## 1. Production Outage Scenario
+**Payments, 14:05.** After adding a generic "retry on failure" aspect to improve reliability, error rates went *up*.
+
+- **Metrics:** `UnexpectedRollbackException: Transaction silently rolled back because it has been marked as rollback-only` on 8% of requests, duplicate emails, and DB connections held 3–4× longer. A logging aspect added in the same release also wrote full request arguments (card tokens, emails) to the logs.
+- **Impact:** inconsistent state, a compliance incident (PII in logs), and degraded latency.
+
+## 2. Root Cause & Broken Code
+Aspect **ordering**: the retry aspect ran *inside* the transaction advice, so each retry re-used a transaction that the first failure had already marked rollback-only. The logging pointcut matched every method in the package, and it logged the arguments.
+```java
+// BROKEN
+@Aspect @Component
+class RetryAspect {
+    @Around("execution(* com.acme.payments..*(..))")                  // far too broad
+    Object retry(ProceedingJoinPoint pjp) throws Throwable {
+        for (int i = 0; i < 3; i++) {
+            try { return pjp.proceed(); } catch (Exception e) { /* swallow and try again */ }
+        }
+        return null;                                                  // swallows the failure completely
+    }
+}
+@Aspect @Component
+class LogAspect {
+    @Before("execution(* com.acme..*(..))")
+    void log(JoinPoint jp) { log.info("{} args={}", jp.getSignature(), Arrays.toString(jp.getArgs())); }   // PII/secrets in logs
+}
+// Transaction advice default order = LOWEST_PRECEDENCE, so the unordered RetryAspect may run INSIDE it
+```
+
+## 3. Staff-Level Fix
+Use narrow, annotation-driven pointcuts, explicit ordering, and safe logging.
+```java
+@Target(METHOD) @Retention(RUNTIME) public @interface RetryOnConflict { int max() default 3; }
+@Target(METHOD) @Retention(RUNTIME) public @interface Audited { String action(); }
+
+@Aspect @Component
+@Order(Ordered.HIGHEST_PRECEDENCE + 10)                              // OUTSIDE the transaction: each attempt gets a fresh tx
+class RetryAspect {
+    @Around("@annotation(retry)")
+    Object around(ProceedingJoinPoint pjp, RetryOnConflict retry) throws Throwable {
+        int attempt = 0;
+        while (true) {
+            try { return pjp.proceed(); }
+            catch (OptimisticLockingFailureException | CannotAcquireLockException e) {     // only retriable, specific exceptions
+                if (++attempt >= retry.max()) throw e;                                       // never swallow the final failure
+                Thread.sleep(ThreadLocalRandom.current().nextLong(10, 50L << attempt));      // backoff + jitter
+            }
+        }
+    }
+}
+
+@Aspect @Component
+@Order(Ordered.LOWEST_PRECEDENCE - 10)                              // INSIDE the transaction, so the audit row commits atomically with the business change
+class AuditAspect {
+    private final AuditRepository audit;
+    @Around("@annotation(a)")
+    Object around(ProceedingJoinPoint pjp, Audited a) throws Throwable {
+        long t0 = System.nanoTime();
+        String outcome = "SUCCESS";
+        try { return pjp.proceed(); }
+        catch (Throwable t) { outcome = "FAILURE:" + t.getClass().getSimpleName(); throw t; }   // always rethrow
+        finally {
+            audit.save(new AuditRecord(a.action(), currentUser(), outcome, (System.nanoTime() - t0) / 1_000_000,
+                                       pjp.getSignature().toShortString()));     // never log args; log the method and ids only
+        }
+    }
+}
+
+@Service
+class PaymentService {
+    @RetryOnConflict(max = 3)
+    @Transactional
+    @Audited(action = "CAPTURE_PAYMENT")
+    public Payment capture(UUID paymentId) { ... }
+}
+```
+```java
+@EnableTransactionManagement(order = Ordered.LOWEST_PRECEDENCE - 100)   // explicit: retry(HIGH) → tx(-100) → audit(-10) → method
+```
+Unit test the aspect (no Spring) and one integration test for ordering:
+```java
+@SpringBootTest class AopOrderTest {
+    @Autowired PaymentService svc; @MockitoSpyBean PaymentRepo repo;
+    @Test void retryStartsFreshTransactionEachTime() {
+        doThrow(new OptimisticLockingFailureException("x")).doCallRealMethod().when(repo).save(any());
+        assertThatCode(() -> svc.capture(id)).doesNotThrowAnyException();
+    }
+}
+```
+
+## 4. Concepts & Internals
+**AOP** separates **cross-cutting concerns** (transactions, security, logging, auditing, caching, retries, metrics) from business logic.
+- **Aspect:** a module of cross-cutting logic (`@Aspect`). **Join point:** a point in execution (in Spring AOP: always a **method execution**). **Pointcut:** an expression selecting join points (`execution(...)`, `@annotation(...)`, `within(...)`, `bean(...)`). **Advice:** the code that runs: `@Before`, `@AfterReturning`, `@AfterThrowing`, `@After` (finally), `@Around` (wraps, can skip or replace the call).
+- **Weaving:** Spring AOP is **proxy-based, at runtime**. `AnnotationAwareAspectJAutoProxyCreator` (a `BeanPostProcessor`) wraps matching beans in a proxy. A **JDK dynamic proxy** (when the bean implements an interface and `proxyTargetClass=false`) or **CGLIB subclass** (Boot default `spring.aop.proxy-target-class=true`).
+- **Limits (Spring AOP):** only **public/protected, non-final** methods (CGLIB), only calls **through the proxy** (self-invocation bypasses it, see Q28), only Spring beans.
+- **Ordering:** `@Order`/`Ordered` on aspects. Lower number = higher precedence = **outermost** on the way in. Same-type advice from different aspects with the same order has undefined relative order.
+
+Example chain: caller → RetryAspect(before) → TransactionInterceptor(begin) → AuditAspect(before) → method → AuditAspect(after, writes row) → TransactionInterceptor(commit) → RetryAspect(after). A failure inside rolls back the transaction, then bubbles out to Retry, which starts a **new** transaction.
+
+Typical examples in an interview: logging/timing, `@Transactional`, `@Cacheable`, `@PreAuthorize`, `@Async`, `@Retryable`, custom `@Audited`.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** aspects hide control flow (debugging through proxies and stack traces), overly broad pointcuts add overhead everywhere, ordering bugs are subtle, and self-invocation silently skips advice. Keep aspects small, annotation-driven and tested; use explicit code for business logic.
+
+**Q: JDK dynamic proxy vs CGLIB: what differs in practice?**
+| | JDK proxy | CGLIB |
+|---|---|---|
+| Requires | An interface (proxy implements it) | A non-final class with a (visible) constructor |
+| Proxy type | Not a subclass: cannot inject by concrete class | A **subclass** of the target |
+| Limits | Only interface methods advised | `final` classes/methods and `private` methods are not advised (silently) |
+| Spring Boot default | No | **Yes** (`proxyTargetClass=true`) |
+```java
+@Service public class ReportService { public final void generate() {...} }   // final → CGLIB cannot override → NO advice applied, no error
+```
+Kotlin and Java records/finals need the `all-open` plugin or `open` classes. Verify with `AopUtils.isAopProxy(bean)` and `AopUtils.isCglibProxy(bean)`.
+
+**Q: Spring AOP vs AspectJ: when do you need real AspectJ?**
+Spring AOP cannot advise: self-invocation, private methods, field access, constructors, or objects not created by Spring. **AspectJ** weaves bytecode (compile-time or load-time) so advice applies everywhere with no proxy, and it is faster at runtime for hot paths (no proxy indirection), at the cost of build complexity (a compiler plugin or javaagent).
+```xml
+<plugin><groupId>dev.aspectj</groupId><artifactId>aspectj-maven-plugin</artifactId>
+  <configuration><complianceLevel>21</complianceLevel><aspectLibraries>...</aspectLibraries></configuration></plugin>
+```
+```java
+@EnableTransactionManagement(mode = AdviceMode.ASPECTJ)      // @Transactional works on self-calls and private methods
+```
+Most teams stay with Spring AOP and fix the design (move the method to another bean) instead.
+
+---
+
+# QE. The `spring-boot security` Snippet in the File (`WebSecurityConfigurerAdapter`) → Modern Equivalent
+
+## 1. Production Outage Scenario
+**Credential-stuffing incident, 02:15.** An attacker logs in to the admin console with `admin / admin123`.
+
+- **Alerts:** a WAF rule for 12,000 `POST /login` attempts from a botnet, then one success followed by a bulk export of 200k customer rows.
+- **Cause found in review:** the config copied from an old tutorial (the snippet in the file) hard-coded an in-memory user, and nothing limited login attempts.
+
+## 2. Root Cause & Broken Code
+```java
+// BROKEN: the pattern from the notes (deprecated in 5.7, removed in Spring Security 6)
+@Configuration @EnableWebSecurity
+public class SecurityConfig extends WebSecurityConfigurerAdapter {
+    @Override
+    protected void configure(AuthenticationManagerBuilder auth) throws Exception {
+        auth.inMemoryAuthentication()
+            .withUser("admin").password("{noop}admin123").roles("ADMIN");     // hard-coded, plaintext, shipped to prod
+    }
+    @Override
+    protected void configure(HttpSecurity http) throws Exception {
+        http.authorizeRequests().antMatchers("/admin/**").hasRole("ADMIN")
+            .anyRequest().authenticated().and().formLogin().and().csrf().disable();
+    }
+}
+```
+
+## 3. Staff-Level Fix
+**Mapping old → new:**
+| Old (≤ Boot 2.6) | New (Boot 3 / Security 6) |
+|---|---|
+| `extends WebSecurityConfigurerAdapter` | Declare a `SecurityFilterChain` `@Bean` |
+| `configure(HttpSecurity)` | `SecurityFilterChain filterChain(HttpSecurity http)` |
+| `configure(AuthenticationManagerBuilder)` | A `UserDetailsService` bean (Boot builds the `AuthenticationManager`), or an explicit `AuthenticationManager` bean |
+| `authorizeRequests()` / `antMatchers()` | `authorizeHttpRequests()` / `requestMatchers()` |
+| `.and()` chaining | Lambda DSL |
+```java
+@Configuration
+@EnableWebSecurity
+@EnableMethodSecurity
+class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain chain(HttpSecurity http) throws Exception {
+        http.authorizeHttpRequests(a -> a
+                .requestMatchers("/login", "/css/**").permitAll()
+                .requestMatchers("/admin/**").hasRole("ADMIN")
+                .anyRequest().authenticated())
+            .formLogin(f -> f.loginPage("/login").failureHandler(new LoginFailureHandler()))
+            .sessionManagement(s -> s.sessionFixation().migrateSession().maximumSessions(1))
+            .logout(l -> l.deleteCookies("JSESSIONID").invalidateHttpSession(true))
+            .headers(h -> h.frameOptions(HeadersConfigurer.FrameOptionsConfig::deny));   // CSRF stays ON for form login
+        return http.build();
+    }
+
+    @Bean
+    UserDetailsService users(UserAccountRepository repo) {                  // DB-backed users
+        return username -> repo.findByUsername(username)
+            .map(u -> User.withUsername(u.username()).password(u.passwordHash())
+                          .roles(u.roles().toArray(String[]::new))
+                          .accountLocked(u.locked()).disabled(!u.enabled()).build())
+            .orElseThrow(() -> new UsernameNotFoundException("bad credentials"));   // generic message: no user enumeration
+    }
+
+    @Bean PasswordEncoder passwordEncoder() { return PasswordEncoderFactories.createDelegatingPasswordEncoder(); }   // {bcrypt}... default
+}
+```
+Secrets/bootstrap: the first admin is created by a one-time migration or an operator, never from source code, and in-memory users exist only in a `@Profile("local")` bean.
+
+## 4. Concepts & Internals
+- `DaoAuthenticationProvider` calls `UserDetailsService.loadUserByUsername`, compares the submitted password to the stored hash through `PasswordEncoder.matches`, and checks account flags (`locked`, `disabled`, `expired`).
+- `DelegatingPasswordEncoder` reads the id prefix `{bcrypt}`, `{argon2}`, `{pbkdf2}`; `{noop}` is plaintext and exists for tests only.
+- bcrypt: salted, adaptive (cost factor, e.g. 10–12 ≈ 100–300 ms per hash), so brute force is slow.
+- Session fixation protection issues a new session ID at login. CSRF protection must stay enabled for cookie sessions.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** a slow hash is a deliberate CPU cost on every login (and a DoS vector, so rate-limit login). Account locking can itself be abused to lock out legitimate users, so prefer progressive delays plus alerts over permanent lockout.
+
+**Q: How do you upgrade stored password hashes (for example, from SHA-1 or low-cost bcrypt) without forcing a reset?**
+Verify with the old scheme, then re-hash with the new one on the next successful login, using `UserDetailsPasswordService`.
+```java
+@Bean
+UserDetailsPasswordService upgrade(UserAccountRepository repo) {
+    return (user, newEncodedPassword) -> {                       // called by DaoAuthenticationProvider when encoder.upgradeEncoding(old) == true
+        repo.updatePasswordHash(user.getUsername(), newEncodedPassword);
+        return User.withUserDetails(user).password(newEncodedPassword).build();
+    };
+}
+@Bean PasswordEncoder encoder() {
+    var legacy = new MessageDigestPasswordEncoder("SHA-1");                              // verify-only for old rows: ids "{sha1}"
+    var map = Map.<String, PasswordEncoder>of("bcrypt", new BCryptPasswordEncoder(12), "sha1", legacy);
+    var d = new DelegatingPasswordEncoder("bcrypt", map);
+    return d;                                                                               // rows must be prefixed {sha1}... via a migration
+}
+```
+Old rows are migrated once to carry the `{sha1}` prefix, and each user is silently upgraded to `{bcrypt}` at the next login. Consider a pepper stored in an HSM/KMS for an extra layer.
+
+**Q: How do you add brute-force protection to the login endpoint?**
+Count failures per username and per IP, apply escalating delays or temporary lockouts, and alert.
+```java
+@Component
+class LoginAttemptListener {
+    private final LoadingCache<String, AtomicInteger> failures = Caffeine.newBuilder().expireAfterWrite(15, TimeUnit.MINUTES).build(k -> new AtomicInteger());
+    @EventListener void onFail(AuthenticationFailureBadCredentialsEvent e) {
+        String u = String.valueOf(e.getAuthentication().getName());
+        int n = failures.get(u).incrementAndGet();
+        if (n >= 5) accounts.lockFor(u, Duration.ofMinutes(Math.min(60, 1L << (n - 5))));      // exponential lock
+    }
+    @EventListener void onOk(AuthenticationSuccessEvent e) { failures.invalidate(e.getAuthentication().getName()); }
+}
+```
+In addition: a rate limit at the gateway/WAF by IP (a distributed attack rotates IPs, so also limit per account), CAPTCHA after N failures, MFA for admin roles, breached-password checks (k-anonymity API), and uniform error messages and timing to prevent username enumeration.
+
+---
+
+**`spring` file is complete (Batches 3–7).** Next in line is `Database.md` (composite keys, indexes, joins, JPA/Hibernate mappings, isolation levels, SQL queries), then `NoSql.md`, `Caching`, `microservices.md`, `PastProject-ExtremelyImportant.md`, and the rest. Say "continue" and I'll start with Database.md.
