@@ -2,3 +2,151 @@ Can you explain how to implement data caching to minimize repeated calls to an e
 For example, if we have an API that retrieves an access token, what strategies can we use to cache the access token effectively? 
 Additionally, what cache refresh policies would you recommend to ensure that the data remains current? 
 This version clearly outlines your query while maintaining a professional tone suitable for an interview.
+
+
+---
+
+# BATCH 9 (part 3) — Caching: How to cache an external API access token, and refresh policies
+Follow-up answers are included inside the question (section 5).
+
+# Q. Data Caching to Minimize Repeated External API Calls: Access-Token Caching and Refresh Policies
+
+## 1. Production Outage Scenario
+**Partner-integration service (200 outbound calls/s), 09:00.** The partner's `/oauth/token` endpoint allows 60 requests per minute per client. Every outbound call first fetches a fresh token.
+
+- **Metrics:** the token endpoint returns `429`, the integration success rate drops to 18%, retries make it worse (token calls at 600/min). 40 pods amplify the problem.
+- **A second incident from the "fixed" version:** a token cached for a fixed 1 hour expires after 55 minutes (the provider changed `expires_in`), producing a burst of `401`s, and all 200 threads refresh simultaneously (a stampede), tripping the rate limit again.
+
+## 2. Root Cause & Broken Code
+No caching at all, then a cache that ignored the token's own expiry and had no single-flight protection.
+```java
+// BROKEN v1: token per call
+String call(String path) {
+    String token = tokenClient.fetchToken();                    // POST /oauth/token every time
+    return rest.get().uri(path).headers(h -> h.setBearerAuth(token)).retrieve().body(String.class);
+}
+
+// BROKEN v2: fixed TTL unrelated to expires_in, no coordination
+private final Cache<String, String> cache = Caffeine.newBuilder().expireAfterWrite(1, TimeUnit.HOURS).build();
+String token() {
+    String t = cache.getIfPresent("t");
+    if (t == null) { t = tokenClient.fetchToken(); cache.put("t", t); }   // 200 threads all see null and all fetch
+    return t;
+}
+```
+
+## 3. Staff-Level Fix
+**Cache the token for exactly its lifetime minus a safety margin, refresh once (single-flight), refresh proactively, and handle a 401 as a hint to refresh.**
+```java
+record Token(String value, Instant expiresAt) {}
+
+@Component
+class TokenCache {
+    private static final Duration SKEW = Duration.ofSeconds(60);          // refresh before real expiry (clock skew + latency)
+    private final TokenClient client;
+
+    private final LoadingCache<String, Token> cache = Caffeine.newBuilder()
+        .expireAfter(new Expiry<String, Token>() {                          // TTL comes from the token itself
+            public long expireAfterCreate(String k, Token t, long now) {
+                return Math.max(0, Duration.between(Instant.now(), t.expiresAt().minus(SKEW)).toNanos()); }
+            public long expireAfterUpdate(String k, Token t, long now, long cur) { return expireAfterCreate(k, t, now); }
+            public long expireAfterRead(String k, Token t, long now, long cur) { return cur; }
+        })
+        .build(k -> client.fetch());                                         // loader runs ONCE per key for all waiting threads (single-flight)
+
+    String get() { return cache.get("partner").value(); }
+
+    void invalidateIf(String used) {                                         // on 401: drop only if the failing token is still the cached one
+        cache.asMap().computeIfPresent("partner", (k, t) -> t.value().equals(used) ? null : t);
+    }
+
+    @Scheduled(fixedDelay = 30_000)                                          // proactive refresh: callers never wait on an expiring token
+    void refreshAhead() {
+        Token t = cache.getIfPresent("partner");
+        if (t == null || Instant.now().isAfter(t.expiresAt().minus(Duration.ofMinutes(5)))) cache.refresh("partner");   // async; old value served until the new one arrives
+    }
+}
+
+@Component
+class PartnerApi {
+    String call(String path) {
+        String token = tokens.get();
+        try { return http(path, token); }
+        catch (HttpClientErrorException.Unauthorized e) {                    // token revoked or provider clock mismatch
+            tokens.invalidateIf(token);
+            return http(path, tokens.get());                                 // ONE retry with a fresh token, never a loop
+        }
+    }
+}
+```
+**Spring's built-in alternative** (preferred when using standard OAuth2): `OAuth2AuthorizedClientManager` with a `clientCredentials()` provider caches the access token in the `OAuth2AuthorizedClientService` and renews it when it is within the `clockSkew` of expiry (see `spring` QA for the setup).
+
+**Across many pods:** each pod caching its own token means 40 token requests per hour (fine for a 60/min limit). If the limit is strict or the provider **invalidates the old token when a new one is issued**, share one token through Redis with a distributed single-flight lock:
+```java
+String sharedToken() {
+    String t = redis.opsForValue().get("partner:token");
+    if (t != null) return t;
+    Boolean leader = redis.opsForValue().setIfAbsent("partner:token:lock", podId, Duration.ofSeconds(10));
+    if (Boolean.TRUE.equals(leader)) {
+        try {
+            Token n = client.fetch();
+            long ttl = Duration.between(Instant.now(), n.expiresAt().minus(SKEW)).getSeconds();
+            redis.opsForValue().set("partner:token", encrypt(n.value()), Duration.ofSeconds(ttl));   // value encrypted at rest
+            return n.value();
+        } finally { redis.delete("partner:token:lock"); }
+    }
+    return waitForToken();                                                   // short bounded polling, then fall back to a direct fetch
+}
+```
+
+## 4. Concepts & Internals: caching strategy for an external API and refresh policies
+**Where caching applies:** responses of an external API (reference data, exchange rates, product info) and credentials (access tokens). Different data, different policy.
+
+| Policy | How it works | Use when |
+|---|---|---|
+| **TTL (time-to-live)** | Entry expires N seconds after write | Data with a known staleness tolerance |
+| **Expiry from the data itself** | TTL = token `expires_in` − skew; honor HTTP `Cache-Control: max-age`/`Expires` | Tokens, HTTP-cacheable responses |
+| **Refresh-ahead / proactive** | Refresh in the background before expiry; callers keep using the old value | Latency-sensitive paths, tokens |
+| **Stale-while-revalidate** | Serve the stale value instantly, refresh asynchronously | Tolerates brief staleness, protects the downstream |
+| **Stale-if-error** | If the refresh fails, keep serving the last good value for a bounded time | Downstream flaky/rate-limited |
+| **Conditional refresh (ETag / `If-None-Match`, `If-Modified-Since`)** | Revalidate cheaply: `304 Not Modified` means no body transfer, no change | APIs that support validators |
+| **Event-driven invalidation** | Provider webhook or Kafka event evicts the key | Data that must be fresh on change |
+| **Negative caching** | Cache "not found" or error responses briefly | Prevents repeated calls for missing keys |
+| **Versioned keys** | `v3:` prefix, bump on schema change | Safe deploys of changed formats |
+
+```java
+// Reference data from an external API: ETag revalidation + stale-if-error
+ResponseEntity<Rates> r = rest.get().uri("/rates").header("If-None-Match", cachedEtag).retrieve()
+    .onStatus(s -> s.value() == 304, (req, res) -> {})            // not modified → keep the cached body
+    .toEntity(Rates.class);
+```
+```yaml
+resilience4j.circuitbreaker.instances.partner: { failure-rate-threshold: 50, wait-duration-in-open-state: 30s }
+# fallback on open circuit → serve last cached value (stale-if-error), flagged in a response header/metric
+```
+**Token specifics:** JWTs carry `exp`, opaque tokens come with `expires_in`. Always subtract a **skew** (30–120 s), never log or expose tokens, store them encrypted if shared, and treat `401` as "refresh once". For `client_credentials`, the token belongs to the **client** (cache one per client and scope), and for user tokens it is **per user** (key by user id, scope), with refresh tokens held securely.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** stale data and security exposure (a cached token is a credential: protect memory dumps, Redis access, and logs), extra moving parts (a scheduler, a lock), and cache-miss spikes on cold start. A shared Redis token adds a network hop and a dependency, so fall back to per-pod fetching if Redis is down.
+
+**Q: 50 pods all refresh the token at the same instant because they started together, and the provider rate-limits the token endpoint. How do you prevent this?**
+Desynchronize the refresh times with **jitter**, spread the pod start-up, and share where possible.
+```java
+Duration margin = Duration.ofSeconds(60).plusSeconds(ThreadLocalRandom.current().nextLong(0, 240));   // each pod refreshes 1–5 min before expiry
+```
+Add: (1) a **per-pod refresh jitter** (above), (2) a **shared L2 token in Redis** with a leader-elected refresh so that only one pod calls the provider, (3) **retry with exponential backoff + jitter** on `429`/`5xx` from the token endpoint, honoring `Retry-After`, and (4) **client-side rate limiting** of token requests (a Resilience4j `RateLimiter` of 30/min per pod) so the pod never exceeds the provider's limit.
+
+**Q: What if the token endpoint is down at the exact moment the token expires?**
+Do not wait until the last second: with the 5-minute refresh-ahead window the pod already holds a token that is valid for several more minutes, and it retries the refresh with backoff in the background. If the provider is down longer than the margin, you still have a **hard expiry** (a token that is actually expired will fail with `401`), so the right behavior is **graceful degradation**: open a circuit breaker for the integration, queue or park the outbound work (an outbox/SQS) for later retry rather than failing user requests, and alert. Do **not** use a token after its true `exp` hoping it works, because that converts a token outage into a stream of 401s.
+```java
+@Scheduled(fixedDelay = 30_000)
+void refreshAhead() {
+    Token t = cache.getIfPresent("partner");
+    if (t != null && Instant.now().isBefore(t.expiresAt().minus(Duration.ofMinutes(5)))) return;
+    try { cache.refresh("partner"); }                                      // failure keeps the old (still valid) token in the cache
+    catch (Exception e) { metrics.counter("token.refresh.failed").increment(); }
+}
+// the outbound client wraps calls in a CircuitBreaker; when it is open → enqueue the request for later instead of failing the user
+```
+
+---
