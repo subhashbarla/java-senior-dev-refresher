@@ -1,2 +1,165 @@
 Prometheus, grafana
 what will you do if production Node goes down ?
+
+
+---
+
+# BATCH 21 (part 2) — Monitoring: Prometheus + Grafana; What to Do if a Production Node Goes Down
+Follow-up answers are included inside each question (section 5).
+
+---
+
+# Q1. Prometheus and Grafana: How Do You Monitor a Production Java/Spring Platform?
+
+## 1. Production Outage Scenario
+**Checkout, 03:10.** Customers report slow payments. Dashboards show everything "green" because only CPU/memory are monitored, and the pager is silent for 40 minutes.
+
+- **Metrics (reality, found later):** p99 latency 6 s, error ratio 12%, Hikari pending threads 150, Kafka consumer lag 2M, GC pause 4 s: none of these were collected or alerted on; CPU was 25%.
+- **Impact:** 40 minutes undetected degradation, SLA breach.
+
+## 2. Root Cause & Broken Code
+Only infrastructure metrics, no service-level (RED/USE) metrics, no SLO alerts, alerts on causes not symptoms, no `for:` duration (flapping) and high-cardinality labels that crashed Prometheus.
+```java
+// BROKEN: high-cardinality label = unbounded time series → Prometheus OOM
+meterRegistry.counter("http_requests", "userId", userId, "url", request.getRequestURI()).increment();   // millions of series
+```
+```yaml
+# BROKEN alert: a cause-based, noisy rule
+- alert: CPUHigh
+  expr: node_cpu_usage > 0.8        # no "for", pages on harmless spikes, misses real user pain
+```
+
+## 3. Staff-Level Fix
+**Expose metrics (Spring Boot 3 + Micrometer):**
+```yaml
+management:
+  endpoints.web.exposure.include: health,prometheus
+  metrics.distribution.percentiles-histogram.http.server.requests: true      # histograms → p99 via histogram_quantile
+  metrics.tags.application: ${spring.application.name}
+```
+```java
+Counter orders = Counter.builder("orders.placed").tag("channel", "web").register(registry);          // low-cardinality tags only
+Timer.builder("payment.latency").publishPercentileHistogram().register(registry).record(() -> pay());
+```
+**Scrape on Kubernetes** (ServiceMonitor with the Prometheus Operator):
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata: { name: order-service }
+spec:
+  selector: { matchLabels: { app: order-service } }
+  endpoints: [ { port: http, path: /actuator/prometheus, interval: 15s } ]
+```
+**Alerts on symptoms (SLO burn rate) with `for` and routing (Alertmanager):**
+```yaml
+groups:
+- name: order-slo
+  rules:
+  - alert: HighErrorRate
+    expr: sum(rate(http_server_requests_seconds_count{status=~"5..",app="order"}[5m])) / sum(rate(http_server_requests_seconds_count{app="order"}[5m])) > 0.02
+    for: 5m
+    labels: { severity: page }
+    annotations: { summary: "5xx > 2% for 5m", runbook: "https://wiki/runbooks/order-5xx" }
+  - alert: HighLatencyP99
+    expr: histogram_quantile(0.99, sum by (le) (rate(http_server_requests_seconds_bucket{app="order"}[5m]))) > 1
+    for: 10m
+    labels: { severity: page }
+  - alert: ConsumerLag
+    expr: kafka_consumergroup_lag > 100000
+    for: 10m
+    labels: { severity: ticket }
+  - alert: HikariPoolPending
+    expr: hikaricp_connections_pending > 10
+    for: 3m
+```
+**Grafana dashboards:** one per service with the four golden signals (**latency, traffic, errors, saturation**): request rate, error ratio, p50/p95/p99, JVM heap/GC pause, thread pools, Hikari active/pending, Kafka lag, DB/cache latency; dashboards as code (provisioned JSON/Terraform), with exemplars linking a slow metric to its trace.
+
+## 4. Concepts & Internals
+**Prometheus:** a pull-based time-series DB. It scrapes `/metrics` endpoints on an interval, stores samples as `metric_name{labels} value timestamp`, and offers **PromQL**. Metric types: **Counter** (only goes up; use `rate()`), **Gauge** (up/down), **Histogram** (buckets, aggregatable across instances via `histogram_quantile`), **Summary** (client-side quantiles, not aggregatable). Service discovery (Kubernetes, Consul, EC2) finds targets; `up{job=…}` shows scrape success; **Alertmanager** deduplicates, groups, silences and routes alerts (PagerDuty/Slack). **Grafana** is the visualization layer (data sources: Prometheus, Loki, Tempo, CloudWatch, Elasticsearch). Methods: **RED** (Rate, Errors, Duration) for services, **USE** (Utilization, Saturation, Errors) for resources, and the four golden signals. Short-lived jobs use the Pushgateway; long-term storage via Thanos/Mimir/Cortex; federation/remote-write for scale.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** pull model needs network reachability and does not suit very short jobs; Prometheus is not a durable long-term store by itself; cardinality and retention drive memory and disk; histograms cost series; alert fatigue if rules are noisy.
+
+**Q: What is cardinality and how do you control it?**
+Each unique label combination is a separate time series; labels like `userId`, `orderId` or raw URL paths explode series count. Use bounded labels (route templates `/orders/{id}`, status class), drop labels via `metric_relabel_configs`, and put unbounded identifiers in logs/traces.
+```yaml
+metric_relabel_configs: [ { source_labels: [userId], action: labeldrop, regex: userId } ]
+```
+
+**Q: How do you alert on an SLO (99.9%) without flapping?**
+Multi-window, multi-burn-rate alerts (page when the 1 h and 5 min burn rates both exceed 14.4× the budget; ticket for the slower 6 h/30 min windows), as covered in the SLO answers earlier (`PastProject-ExtremelyImportant.md`).
+
+---
+
+# Q2. What Will You Do if a Production Node Goes Down?
+
+## 1. Production Outage Scenario
+**Black Friday, 14:07.** A Kubernetes worker node (or an EC2 instance behind an ALB) disappears: 18 pods vanish, including 2 of 3 replicas of the payment service and a Kafka broker; checkout error rate 35%.
+
+- **Metrics:** `up{...}==0` for 20 targets, `kube_node_status_condition{condition="Ready",status="true"}==0`, ALB `UnHealthyHostCount` 3, `kafka_controller_offlinepartitionscount` 1, Redis latency rising, DB connections dropped.
+- **Impact:** failed payments, partial data unavailability, and the risk of a cascading overload on the surviving nodes.
+
+## 2. Root Cause & Broken Code
+No redundancy or protection: the replicas of a critical service were **scheduled on the same node**, no PodDisruptionBudget, no readiness gating, and the load balancer kept sending traffic to a dead target for 90 s.
+```yaml
+# BROKEN
+replicas: 3                      # but no anti-affinity: all 3 pods landed on node-a
+# no readinessProbe, no PDB, health check interval 30s × 3 failures = 90s before the ALB removes the target
+```
+
+## 3. Staff-Level Fix and the Response Runbook
+**Immediate response (first minutes), in order:**
+1. **Acknowledge and assess blast radius** (dashboards, alerts): which services, which zone, customer impact; declare an incident and roles (incident commander, comms).
+2. **Mitigate before diagnosing:** confirm the load balancer removed the unhealthy targets, shift traffic (route to the healthy zone/region), scale up the surviving replicas, shed non-critical load (feature flags, rate limits, degrade optional features).
+3. **Restore capacity:** Kubernetes reschedules pods automatically; if the node is gone, let the cluster autoscaler/ASG replace it (`kubectl get nodes`, `kubectl describe node`, `kubectl get pods -o wide --field-selector spec.nodeName=…`), otherwise cordon/drain and add a node.
+4. **Check stateful pieces:** Kafka under-replicated/offline partitions (ISR, leader election), DB failover (Multi-AZ RDS promotes the standby in 60–120 s), cache warm-up, in-flight transactions and consumer lag/duplicates (idempotent consumers).
+5. **Diagnose root cause** after stability: node logs, `dmesg`/OOM-kill, cloud events (spot reclaim, hardware failure, AZ issue), kubelet logs, recent deploys/config changes.
+6. **Communicate and follow up:** status page, then a blameless postmortem with action items.
+```bash
+kubectl get nodes; kubectl describe node <node> | sed -n '/Conditions/,/Addresses/p'
+kubectl get pods -A -o wide | grep <node>; kubectl get events -A --sort-by=.lastTimestamp | tail -30
+kubectl drain <node> --ignore-daemonsets --delete-emptydir-data     # for a node that is unhealthy but alive
+aws elbv2 describe-target-health --target-group-arn $TG
+```
+**Hardening so a node loss is a non-event:**
+```yaml
+spec:
+  replicas: 4
+  template:
+    spec:
+      topologySpreadConstraints:                                  # spread across nodes and AZs
+      - maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector: { matchLabels: { app: payment } }
+      containers:
+      - name: payment
+        readinessProbe: { httpGet: { path: /actuator/health/readiness, port: 8080 }, periodSeconds: 5, failureThreshold: 2 }
+        resources: { requests: { cpu: "500m", memory: 1Gi }, limits: { memory: 1Gi } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: payment }
+spec: { minAvailable: 75%, selector: { matchLabels: { app: payment } } }
+```
+ALB: lower the health-check interval/thresholds (e.g. 10 s × 2) and enable connection draining; use Multi-AZ for data stores, Kafka `replication.factor=3, min.insync.replicas=2, rack awareness`; clients with timeouts, retries with back-off and circuit breakers; capacity headroom (N+1/N+2) so survivors can absorb the load; regular game days / chaos experiments (kill a node on purpose).
+
+## 4. Concepts & Internals
+Node failure detection: kubelet heartbeats (`Lease`) → the node controller marks it `NotReady`/`Unknown` after `node-monitor-grace-period` (40 s) and evicts pods after the default 5 min of `NoExecute` tolerations (lower with `tolerationSeconds`); ALB health checks remove targets after N failed checks; Kafka controller elects new partition leaders from the ISR; RDS Multi-AZ fails over via DNS. **MTTD** (detect) and **MTTR** (recover) are the goals; **graceful** loss (drain) vs **ungraceful** (crash) behave differently for in-flight requests.
+
+## 5. Trade-offs & Follow-ups (with answers)
+- **Cost:** redundancy (N+1/N+2, multi-AZ) costs money and cross-AZ traffic; tight health checks risk false positives (flapping); aggressive eviction timers can cause unnecessary reschedules.
+
+**Q: How do you know whether a node loss caused data loss or duplicate processing?**
+Check Kafka offsets/consumer lag and `under-replicated` partitions (with `acks=all, min.insync.replicas=2` no acknowledged data is lost), reconcile orders vs payments, and rely on idempotency keys/idempotent consumers so redelivery does not duplicate effects (see `Kafka.md` answers).
+
+**Q: What if it's a whole AZ that went down?**
+Traffic shifts to the remaining AZs (ALB cross-zone), so capacity planning must tolerate losing one AZ (e.g. 3 AZs → run at ≤ 66% utilisation); databases fail over to the standby; if the region is impaired, execute the DR runbook (Route 53 failover to another region, with RTO/RPO agreed in advance).
+```bash
+aws route53 change-resource-record-sets --hosted-zone-id Z123 --change-batch file://failover-to-dr.json
+```
+
+---
+
+**Batch 21 (Monitoring) done.**
+Say "continue" for Batch 22: `Coding.md` and `DSA.md`.
